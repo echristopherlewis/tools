@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from typing import Any, Dict, List, Optional, Tuple, Union
 from unittest import mock
@@ -115,6 +116,25 @@ class Env(unittest.TestCase):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             f.write(content if isinstance(content, str) else json.dumps(content))
+
+    def write_codex_daemon(self, pid: int, start: Optional[float] = None, raw: Optional[str] = None) -> None:
+        """Write <codex dir>/app-server-daemon/daemon.pid: JSON with the pid and, if start is given,
+        processIdentity.startSeconds; raw replaces the whole content."""
+        path = os.path.join(self.codex, "app-server-daemon", "daemon.pid")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        data: Dict[str, Any] = {"pid": pid}
+        if start is not None:
+            data["processIdentity"] = {"startSeconds": start}
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(raw if raw is not None else json.dumps(data))
+
+    def write_codex_lock(self, name: str, mtime: Optional[float] = None) -> None:
+        """Write an empty <codex dir>/thread-writer-locks/<name>, optionally with the given mtime."""
+        path = os.path.join(self.codex, "thread-writer-locks", name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w").close()
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
 
     def read_stars_file(self) -> Dict[str, Any]:
         with open(self.stars_file()) as f:
@@ -580,6 +600,47 @@ class LiveSessions(Env):
     def test_live_sessions_missing_dir_and_codex(self) -> None:
         self.assertEqual(ai.SOURCES["claude"].live_sessions(), {})
         self.assertEqual(ai.SOURCES["codex"].live_sessions(), {})
+
+    def test_codex_live_sessions(self) -> None:
+        now = time.time()
+        self.write_codex_daemon(os.getpid(), now - 100)
+        self.write_codex_lock(X_ID + ".lock", now - 10)
+        self.write_codex_lock(".coordination.lock", now)
+        self.write_codex_lock("notes.txt", now)
+        self.write_codex_lock(Y_ID + ".lock", now - 500)  # older than the daemon: stale
+        self.assertEqual(ai.SOURCES["codex"].live_sessions(), {X_ID: ""})
+
+    def test_codex_live_sessions_needs_live_daemon(self) -> None:
+        self.write_codex_lock(X_ID + ".lock")
+        src = ai.SOURCES["codex"]
+        self.assertEqual(src.live_sessions(), {})  # no daemon.pid
+        for raw in ("{not json", "[1]", '{"pid": "x"}', '{"pid": true}', "{}"):
+            self.write_codex_daemon(0, raw=raw)
+            self.assertEqual(src.live_sessions(), {}, raw)
+        self.write_codex_daemon(dead_pid(), time.time() - 100)
+        self.assertEqual(src.live_sessions(), {})
+
+    def test_codex_live_sessions_missing_locks_dir(self) -> None:
+        self.write_codex_daemon(os.getpid(), time.time())
+        self.assertEqual(ai.SOURCES["codex"].live_sessions(), {})
+
+    def test_codex_live_sessions_falls_back_to_pid_file_mtime(self) -> None:
+        now = time.time()
+        self.write_codex_daemon(os.getpid())  # no startSeconds
+        daemon_file = os.path.join(self.codex, "app-server-daemon", "daemon.pid")
+        os.utime(daemon_file, (now - 100, now - 100))
+        self.write_codex_lock(X_ID + ".lock", now - 50)
+        self.write_codex_lock(Y_ID + ".lock", now - 300)
+        self.assertEqual(ai.SOURCES["codex"].live_sessions(), {X_ID: ""})
+
+    def test_codex_load_and_list_open(self) -> None:
+        self.write_codex_daemon(os.getpid(), time.time() - 100)
+        self.write_codex_lock(X_ID + ".lock", time.time())
+        ss = self.sessions()
+        self.assertEqual([i for i, s in ss.items() if s.live], [X_ID])
+        self.assertEqual(ss[X_ID].live, "open")
+        rows = self.rows(self.run_cli("--list", "--open").stdout)
+        self.assertEqual([r[2] for r in rows], [X_ID])
 
     def test_pid_alive(self) -> None:
         self.assertTrue(ai.pid_alive(os.getpid()))

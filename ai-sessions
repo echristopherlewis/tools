@@ -2,8 +2,8 @@
 """ai-sessions: browse and search Claude Code and Codex CLI session transcripts.
 
 Interactive (curses) by default; --list and --show are plain-text, scriptable.
-Claude Code sessions that are running in some terminal right now are marked "open" (list,
-preview, viewer; --list --open and the o key show only those).
+Claude Code sessions running in some terminal, and Codex sessions loaded by its background
+service, are marked "open" (list, preview, viewer; --list --open and the o key show only those).
 --star / --unstar mark sessions as favorites and --star-status reports it; without an
 ID they act on the session they are run from inside (see CODEX_THREAD_ID / CLAUDE_CODE_SESSION_ID below).
 Standard library only; works on Python 3.6+.
@@ -12,7 +12,9 @@ Environment:
   AI_SESSIONS_CLAUDE_DIR  Claude Code projects dir (default ~/.claude/projects); the running-
                           session markers are read from the sibling "sessions" dir
                           (default ~/.claude/sessions)
-  AI_SESSIONS_CODEX_DIR   Codex home dir          (default ~/.codex)
+  AI_SESSIONS_CODEX_DIR   Codex home dir          (default ~/.codex); open sessions are read
+                          from <dir>/thread-writer-locks, trusted only while the daemon in
+                          <dir>/app-server-daemon/daemon.pid is alive
   AI_SESSIONS_CLAUDE_CMD  command used to resume Claude sessions (default "claude")
   AI_SESSIONS_CODEX_CMD   command used to resume Codex sessions  (default "codex")
                           A word containing {id} gets the session id substituted;
@@ -642,7 +644,7 @@ class Source(object):
 
         Returns:
             A dict mapping session id to its status ("busy", "idle", or "" if unknown); empty
-            unless the tool leaves a running-session marker (only Claude Code does).
+            unless the tool leaves a running-session marker (Claude Code and Codex do).
 
         Example: the base class -> {}
         """
@@ -1208,6 +1210,9 @@ class CodexSource(Source):
     resume_args = ["resume", "{id}"]
     session_env_var = "CODEX_THREAD_ID"
 
+    # A lock file may be this much older than the daemon's recorded start and still count.
+    LOCK_SLACK_SECONDS = 2.0
+
     # Codex injects context as user messages: a leading XML-ish tag wrapping the whole
     # message (WRAPPER_TAG, checked together with a trailing ">") or one of these prefixes.
     WRAPPER_TAG: Pattern[str] = re.compile(r"^<[A-Za-z_][\w\-]*[\s>/]")
@@ -1233,6 +1238,72 @@ class CodexSource(Source):
         Example: no env var -> "/home/me/.codex/sessions"
         """
         return os.path.join(self._root(), "sessions")
+
+    def live_sessions(self) -> Dict[str, str]:
+        """Sessions loaded by the Codex background service (app-server daemon) right now.
+
+        While the daemon has a session loaded for a terminal, the desktop app or the IDE
+        extension, it keeps an empty <codex dir>/thread-writer-locks/<session id>.lock file and
+        deletes it about a minute after the last client closes the session. The daemon records
+        itself in <codex dir>/app-server-daemon/daemon.pid. This format is undocumented (observed
+        on Codex 0.172) and sessions run without the daemon are not detected. If the daemon is
+        gone, any lock files are stale leftovers, so lock files older than the daemon's start are
+        ignored too.
+
+        Returns:
+            A dict mapping session id to "" (status unknown); empty when there is no live daemon
+            or no lock directory.
+
+        Example: daemon.pid with a live pid and a fresh thread-writer-locks/a1.lock -> {"a1": ""};
+        the same with a dead pid, or a lock file written before the daemon started -> {}
+        """
+        started = self._daemon_start_time()
+        if started is None:
+            return {}
+        locks_dir = os.path.join(self._root(), "thread-writer-locks")
+        try:
+            names = os.listdir(locks_dir)
+        except OSError:
+            return {}
+        live: Dict[str, str] = {}
+        for name in names:
+            if name.startswith(".") or not name.endswith(".lock"):
+                continue  # skips .coordination.lock
+            try:
+                locked_at = os.stat(os.path.join(locks_dir, name)).st_mtime
+            except OSError:
+                continue
+            if locked_at >= started - self.LOCK_SLACK_SECONDS:
+                live[name[:-len(".lock")]] = ""
+        return live
+
+    def _daemon_start_time(self) -> Optional[float]:
+        """When the live Codex background daemon started, from <codex dir>/app-server-daemon/daemon.pid.
+
+        Returns:
+            The start time as epoch seconds ("processIdentity.startSeconds", else the file's own
+            mtime), or None when the file is missing or unusable or its pid is not alive.
+
+        Example: {"pid": 123, "processIdentity": {"startSeconds": 1795480143}} with pid 123 alive
+        -> 1795480143.0; the same with pid 123 dead, or a corrupt file -> None
+        """
+        path = os.path.join(self._root(), "app-server-daemon", "daemon.pid")
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            file_mtime = os.stat(path).st_mtime
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        pid = data.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or not pid_alive(pid):
+            return None
+        identity = data.get("processIdentity")
+        start = identity.get("startSeconds") if isinstance(identity, dict) else None
+        if isinstance(start, (int, float)) and not isinstance(start, bool):
+            return float(start)
+        return file_mtime
 
     def discover(self) -> List[str]:
         """List the rollouts: <root>/sessions/**/rollout-*.jsonl.
@@ -4458,7 +4529,7 @@ def cmd_list(sessions: List[Session], query: str, source: Optional[str],
         query: Search terms; "" lists everything.
         source: "claude", "codex" or None for both.
         starred_only: True to list only starred sessions (the columns do not change).
-        live_only: True to list only sessions open in a terminal (Claude Code only).
+        live_only: True to list only sessions open in a terminal (Claude Code and Codex).
 
     Returns:
         Exit code 0.
@@ -4626,7 +4697,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--show", metavar="ID", help="print a transcript (id or unique prefix)")
     ap.add_argument("--starred", action="store_true", help="with --list: only starred sessions")
     ap.add_argument("--open", action="store_true",
-                    help="with --list: only sessions open in a terminal now (Claude Code only)")
+                    help="with --list: only sessions open in a terminal now (Claude Code and Codex)")
     star = ap.add_mutually_exclusive_group()
     star.add_argument("--star", metavar="ID", nargs="?", const="",
                       help="star a session (id or unique prefix); without ID, the session "

@@ -42,7 +42,8 @@ One executable script (no `.py` suffix), in layers:
    never stored in it. Stars are user data in `$XDG_DATA_HOME/ai-sessions/stars.json`
    (`StarStore`, singleton `STARS`: `STARS.read()` / `STARS.set()`, which re-reads before
    writing); they are applied in `INDEX.load` as `Session.starred`, not cached. Likewise
-   `Source.live_sessions()` (Claude Code's `~/.claude/sessions/<pid>.json` markers, pid-checked)
+   `Source.live_sessions()` (Claude Code's `~/.claude/sessions/<pid>.json` markers, pid-checked;
+   Codex's `thread-writer-locks/<id>.lock` files, trusted only while `app-server-daemon/daemon.pid` is alive)
    is applied in `INDEX.load` as `Session.live` ("", "busy", "idle" or "open"), fresh each
    call and not cached, so no `INDEX_VERSION` bump. The
    `skills/star-session` skill (Claude Code and Codex) calls `ai-sessions --star` /
