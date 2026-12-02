@@ -108,6 +108,14 @@ class Env(unittest.TestCase):
     def stars_file(self) -> str:
         return os.path.join(self.data, "ai-sessions", "stars.json")
 
+    def write_live(self, name: str, content: Any) -> None:
+        """Write a Claude Code running-session marker (<claude dir>/../sessions/<name>) with the
+        given content: a dict is written as JSON, a str as is."""
+        path = os.path.join(self.tmp, "sessions", name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content if isinstance(content, str) else json.dumps(content))
+
     def read_stars_file(self) -> Dict[str, Any]:
         with open(self.stars_file()) as f:
             return json.load(f)["stars"]
@@ -534,6 +542,87 @@ class Stars(Env):
         self.assertEqual((s.id, err), (A_ID, None))
         s, err = ai.find_session(ss, "zzz")
         self.assertEqual((s, err), (None, "ai-sessions: no session matches 'zzz'\n"))
+
+
+def dead_pid() -> int:
+    """The pid of a process that has already exited."""
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    return p.pid
+
+
+class LiveSessions(Env):
+    run_cli = Cli.run_cli
+    rows = Cli.rows
+
+    def test_live_sessions_reads_markers(self) -> None:
+        self.write_live("%d.json" % os.getpid(), {"pid": os.getpid(), "sessionId": A_ID, "status": "busy"})
+        self.write_live("%d.json" % (os.getpid() + 1), {"pid": os.getpid(), "sessionId": B_ID})
+        self.write_live("%d.json" % (os.getpid() + 2), {"pid": os.getpid(), "sessionId": C_ID, "status": 7})
+        self.assertEqual(ai.SOURCES["claude"].live_sessions(), {A_ID: "busy", B_ID: "", C_ID: ""})
+
+    def test_live_sessions_skips_dead_pid(self) -> None:
+        pid = dead_pid()
+        self.write_live("%d.json" % pid, {"pid": pid, "sessionId": A_ID, "status": "idle"})
+        self.assertEqual(ai.SOURCES["claude"].live_sessions(), {})
+
+    def test_live_sessions_skips_bad_files(self) -> None:
+        pid = os.getpid()
+        self.write_live("%d.json" % pid, "{not json")
+        self.write_live("1.json", [1, 2])
+        self.write_live("2.json", {"pid": "x", "sessionId": A_ID})
+        self.write_live("3.json", {"pid": pid})
+        self.write_live("4.json", {"pid": pid, "sessionId": 5})
+        self.write_live("%d.abc123.key" % pid, {"pid": pid, "sessionId": B_ID})
+        self.write_live("notes.json", {"pid": pid, "sessionId": C_ID})
+        self.assertEqual(ai.SOURCES["claude"].live_sessions(), {})
+
+    def test_live_sessions_missing_dir_and_codex(self) -> None:
+        self.assertEqual(ai.SOURCES["claude"].live_sessions(), {})
+        self.assertEqual(ai.SOURCES["codex"].live_sessions(), {})
+
+    def test_pid_alive(self) -> None:
+        self.assertTrue(ai.pid_alive(os.getpid()))
+        self.assertFalse(ai.pid_alive(dead_pid()))
+        with mock.patch("os.kill", side_effect=PermissionError):
+            self.assertTrue(ai.pid_alive(12345))
+        self.assertFalse(ai.pid_alive(0))
+
+    def test_load_sets_live_and_does_not_cache_it(self) -> None:
+        self.write_live("%d.json" % os.getpid(), {"pid": os.getpid(), "sessionId": A_ID, "status": "busy"})
+        self.write_live("1.json", {"pid": os.getpid(), "sessionId": B_ID})
+        ss = self.sessions()
+        self.assertEqual({i: s.live for i, s in ss.items() if s.live}, {A_ID: "busy", B_ID: "open"})
+        with open(os.path.join(self.cache, "ai-sessions", "index.json"), "rb") as f:
+            self.assertNotIn(b"live", f.read())
+        os.remove(os.path.join(self.tmp, "sessions", "%d.json" % os.getpid()))
+        self.assertEqual([i for i, s in self.sessions().items() if s.live], [B_ID])
+
+    def test_filter_live_only(self) -> None:
+        self.write_live("%d.json" % os.getpid(), {"pid": os.getpid(), "sessionId": A_ID})
+        ss = list(self.sessions().values())
+        flt = ai.SessionFilter(live_only=True)
+        self.assertEqual([s.id for s in flt.select(ss)], [A_ID])
+        self.assertEqual(flt.describe(), ["open"])
+        self.assertEqual(len(ai.SessionFilter().select(ss)), 6)
+
+    def test_list_open(self) -> None:
+        self.write_live("%d.json" % os.getpid(), {"pid": os.getpid(), "sessionId": A_ID, "status": "idle"})
+        rows = self.rows(self.run_cli("--list", "--open").stdout)
+        self.assertEqual([r[2] for r in rows], [A_ID])
+        self.assertEqual(len(rows[0]), 5)  # columns unchanged
+        self.assertEqual(self.run_cli("--list", "--open", "--source", "codex").stdout, "")
+        self.run_cli("--open", expect=2)
+
+    def test_render_header_line(self) -> None:
+        s = self.sessions()[A_ID]
+        base = ai.render(s, [], 60, False)
+        s.live = "busy"
+        lines, start = ai.render(s, [], 60, False)
+        self.assertEqual(start, base[1] + 1)
+        self.assertIn(("Open:    in another terminal (busy)", "meta", ()), lines)
+        s.live = "open"
+        self.assertIn(("Open:    in another terminal", "meta", ()), ai.render(s, [], 60, False)[0])
 
 
 class StarCli(Env):
@@ -1447,7 +1536,66 @@ class Tui(Env):
         self.assertTrue(self.scr.any_frame(" starred: First prompt becomes the title"))
         self.assertTrue(self.scr.any_frame(" unstarred: Second codex prompt about walruses"))
         row = [ln for ln in self.scr.frames[1].splitlines() if "2025-03-04 08:01" in ln][0]
-        self.assertIn("2025-03-04 08:01 * CC", row)
+        self.assertIn("2025-03-04 08:01 *  CC", row)
+
+    def test_live_marker_and_o_key(self) -> None:
+        self.write_live("%d.json" % os.getpid(), {"pid": os.getpid(), "sessionId": D_ID, "status": "busy"})
+        app = self.run_keys(["o", "o", "q"])
+        mark = ai.live_marker()
+        row = [ln for ln in self.scr.frames[0].splitlines() if "2025-03-04 08:01" in ln][0]
+        self.assertIn("2025-03-04 08:01  %s CC" % mark, row)
+        self.assertIn("Open:    in another terminal (busy)", self.scr.frames[0])
+        self.assertTrue(self.scr.any_frame(" showing only open sessions"))
+        self.assertTrue(self.scr.any_frame("filter: open"))
+        self.assertTrue(self.scr.any_frame(" showing all sessions"))
+        self.assertEqual(len(app._view), 6)
+        app = self.run_keys(["o", "q"])
+        self.assertEqual([s.id for s in app._view], [D_ID])
+
+    def test_live_marker_with_star(self) -> None:
+        ai.STARS.set(D_ID, True)
+        self.write_live("%d.json" % os.getpid(), {"pid": os.getpid(), "sessionId": D_ID})
+        self.run_keys(["q"])
+        self.assertIn("2025-03-04 08:01 *%s CC" % ai.live_marker(), self.scr.frames[0])
+
+    def test_live_attrs_in_themes(self) -> None:
+        a = self.colored_attrs(256, {"AI_SESSIONS_THEME": "claude", "COLORFGBG": "15;0"})
+        for prefix in ("", "stripe_", "sel_"):
+            self.assertIn(prefix + "live", a)
+        self.assertIn((ai.Theme.PALETTES["dark"]["live"], -1), self.pairs.values())
+        a = self.colored_attrs(8, {"AI_SESSIONS_THEME": "basic"})
+        self.assertIn((curses.COLOR_GREEN, -1), self.pairs.values())
+        self.assertIn("sel_live", a)
+
+    def test_resume_live_asks_first(self) -> None:
+        self.write_live("%d.json" % os.getpid(), {"pid": os.getpid(), "sessionId": D_ID})
+        with mock.patch("os.path.isdir", return_value=True):
+            app = self.run_keys(["r", "\n", "q"])           # Enter alone declines
+            self.assertIsNone(app.resume)
+            self.assertTrue(self.scr.any_frame("session is open in another terminal; resume anyway? (y/N)"))
+            self.assertTrue(self.scr.any_frame(" resume cancelled"))
+            app = self.run_keys(["r", "n", "\n", "q"])
+            self.assertIsNone(app.resume)
+            app = self.run_keys(["r", "\x1b", "q"])
+            self.assertIsNone(app.resume)
+            app = self.run_keys(["r", "y", "\n"])
+            self.assertEqual(app.resume.id, D_ID)
+            app = self.run_keys(["e", "Y", "\n", "\n"])
+            self.assertEqual(app.resume.id, D_ID)
+            # a session that is not open resumes without asking
+            app = self.run_keys(["j", "r"])
+            self.assertEqual(app.resume.id, Y_ID)
+
+    def test_viewer_resume_live_asks_first(self) -> None:
+        self.write_live("%d.json" % os.getpid(), {"pid": os.getpid(), "sessionId": D_ID})
+        with mock.patch("os.path.isdir", return_value=True):
+            app = self.run_keys(["\n", "r", "\n", "q", "q"])
+            self.assertIsNone(app.resume)
+            self.assertTrue(self.scr.any_frame("resume anyway? (y/N)"))
+            self.assertTrue(self.scr.any_frame("resume cancelled"))
+            self.assertTrue(self.scr.any_frame(" CC %s " % ai.live_marker()))
+            app = self.run_keys(["\n", "r", "y", "\n"])
+            self.assertEqual(app.resume.id, D_ID)
 
     def test_star_key_write_failure_shows_status(self) -> None:
         with mock.patch.object(ai.STARS, "set", side_effect=OSError("disk full")):

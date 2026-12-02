@@ -2,12 +2,16 @@
 """ai-sessions: browse and search Claude Code and Codex CLI session transcripts.
 
 Interactive (curses) by default; --list and --show are plain-text, scriptable.
+Claude Code sessions that are running in some terminal right now are marked "open" (list,
+preview, viewer; --list --open and the o key show only those).
 --star / --unstar mark sessions as favorites and --star-status reports it; without an
 ID they act on the session they are run from inside (see CODEX_THREAD_ID / CLAUDE_CODE_SESSION_ID below).
 Standard library only; works on Python 3.6+.
 
 Environment:
-  AI_SESSIONS_CLAUDE_DIR  Claude Code projects dir (default ~/.claude/projects)
+  AI_SESSIONS_CLAUDE_DIR  Claude Code projects dir (default ~/.claude/projects); the running-
+                          session markers are read from the sibling "sessions" dir
+                          (default ~/.claude/sessions)
   AI_SESSIONS_CODEX_DIR   Codex home dir          (default ~/.codex)
   AI_SESSIONS_CLAUDE_CMD  command used to resume Claude sessions (default "claude")
   AI_SESSIONS_CODEX_CMD   command used to resume Codex sessions  (default "codex")
@@ -49,6 +53,7 @@ Environment:
 #                         +----------+
 #                              | discover() -> transcript paths
 #                              | parse(path) -> Summary + [Msg]
+#                              | live_sessions() -> {session id: status} of sessions open now
 #                              v
 #   +-------------------------------------------+   read()   +-----------+
 #   | SessionIndex  (singleton INDEX)           |<-----------| StarStore |  stars.json
@@ -87,14 +92,15 @@ Environment:
 #       live, how to parse one into a Summary and [Msg] (dropping injected NOISE), and how to
 #       build the command that resumes a session.
 #   Session        One session as the UI sees it: the Summary's fields as attributes, plus
-#       project, starred and search_text; resume_argv() / resume_cmd() defer to its Source.
+#       project, starred, live and search_text; resume_argv() / resume_cmd() defer to its Source.
 #   Theme          Every color decision: terminal background detection, the list's row
 #       stripe, the palette, and the curses attribute table that App gives its Screen.
 #   StarStore      Starred session ids (user data, stars.json); SessionIndex.load marks
-#       Session.starred from it, and the * key and --star / --unstar change it.
+#       Session.starred from it, and the * key and --star / --unstar change it. Session.live
+#       is set the same way (fresh each load, never cached) from Source.live_sessions().
 #   SessionIndex   Builds and caches the Summary index (re-parsing only changed transcripts),
 #       returns Sessions, and keeps recently parsed transcripts in memory.
-#   SessionFilter  Query, source, project, starred-only and sort mode: which sessions the
+#   SessionFilter  Query, source, project, starred-only, open-only and sort mode: which sessions the
 #       list shows and in what order. Used by App and cmd_list.
 #   MarkdownRenderer  Turns an assistant reply into styled Lines; called only from render().
 #   KeyBinding     One row of KEY_BINDINGS, the single table behind App's and Viewer's keymaps
@@ -175,7 +181,7 @@ CMD_PEEK = 400             # how far into a user message to look for <command-na
 RESULT_PREVIEW_LINES = 6   # tool-result lines shown before "... (N more lines)"
 TRANSCRIPT_CACHE_SIZE = 6  # parsed transcripts kept in memory (LRU)
 DATE_COL_WIDTH = 17        # "YYYY-MM-DD HH:MM" plus a space, in the session list
-STAR_COL_WIDTH = 2         # "* " (starred) or "  " in the session list, before the tag
+MARK_COL_WIDTH = 3         # star, open-in-a-terminal marker and a space in the session list, before the tag
 TAG_COL_WIDTH = 3          # "CC " / "CX " in the session list
 SIDE_BY_SIDE_MIN_COLS = 100  # at least this wide: list | preview, else list over preview
 # ISO-8601-ish timestamps with optional fraction and Z / +hh:mm / +hhmm offset.
@@ -324,6 +330,36 @@ def transcript_glyphs() -> Tuple[str, str]:
     """
     enc = (locale.getpreferredencoding(False) or "").lower().replace("-", "").replace("_", "")
     return ("⏺", "⎿") if enc == "utf8" else ("*", "|")
+
+
+def live_marker() -> str:
+    """The mark for a session that is open in a terminal: a filled circle when UTF-8, else "o".
+
+    Examples: with a UTF-8 locale -> "●"; with an ASCII locale -> "o"
+    """
+    return "●" if utf8_locale() else "o"
+
+
+def pid_alive(pid: int) -> bool:
+    """Whether a process with this id is running (signal 0 only checks, it sends nothing).
+
+    Args:
+        pid: A process id.
+
+    Returns:
+        True if the process exists, including one owned by another user.
+
+    Examples: pid_alive(os.getpid()) -> True; the pid of a process that has exited -> False
+    """
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return True
 
 
 def utf8_locale() -> bool:
@@ -596,6 +632,17 @@ class Source(object):
 
         Returns:
             A dict mapping session id to title; empty unless the tool keeps names elsewhere.
+
+        Example: the base class -> {}
+        """
+        return {}
+
+    def live_sessions(self) -> Dict[str, str]:
+        """Sessions of this tool that are running in some terminal right now.
+
+        Returns:
+            A dict mapping session id to its status ("busy", "idle", or "" if unknown); empty
+            unless the tool leaves a running-session marker (only Claude Code does).
 
         Example: the base class -> {}
         """
@@ -879,6 +926,42 @@ class ClaudeSource(Source):
         Example: no env var -> "/home/me/.claude/projects"
         """
         return os.path.expanduser(os.environ.get("AI_SESSIONS_CLAUDE_DIR") or "~/.claude/projects")
+
+    def live_sessions(self) -> Dict[str, str]:
+        """Sessions running now, from the markers Claude Code keeps in <claude dir>/sessions/<pid>.json
+        (the "sessions" directory next to the projects directory). The format is undocumented,
+        so every problem (no directory, bad JSON, wrong types) just skips that file, and a file
+        left behind by a crash is skipped because its pid is no longer alive.
+
+        Returns:
+            A dict mapping session id to the file's "status" ("busy" or "idle"), or "" when it
+            has none usable.
+
+        Example: sessions/123.json {"pid": 123, "sessionId": "a1", "status": "busy"} with pid 123
+        alive -> {"a1": "busy"}; the same with pid 123 dead, or a sessions/123.key file -> {}
+        """
+        sessions_dir = os.path.join(os.path.dirname(self._root().rstrip("/")), "sessions")
+        try:
+            names = os.listdir(sessions_dir)
+        except OSError:
+            return {}
+        live: Dict[str, str] = {}
+        for name in names:
+            if not re.match(r"^\d+\.json$", name):
+                continue
+            try:
+                with open(os.path.join(sessions_dir, name), encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            pid, sid, status = data.get("pid"), data.get("sessionId"), data.get("status")
+            if not isinstance(sid, str) or not sid or isinstance(pid, bool) or not isinstance(pid, int):
+                continue
+            if pid_alive(pid):
+                live[sid] = status if isinstance(status, str) else ""
+        return live
 
     def scan_root(self) -> str:
         """Transcripts live anywhere under the projects directory.
@@ -1378,6 +1461,7 @@ class Session(object):
     project: str
     search_text: str
     starred: bool
+    live: str
 
     def __init__(self, d: Summary) -> None:
         """Build a Session from an index Summary dict, adding project, title fallback and search_text.
@@ -1388,9 +1472,11 @@ class Session(object):
         Example: Session({"source": "claude", "id": "a1", "cwd": "/work/proj", "title": "",
         "blob": "Fix", ...}) -> .project == "proj", .title == "(untitled)",
         .search_text == "(untitled)\\nproj\\n/work/proj\\nfix"; with cwd "" -> .project == "-";
-        .starred is False unless d has "starred" (SessionIndex.load sets it from stars.json)
+        .starred is False unless d has "starred" (SessionIndex.load sets it from stars.json);
+        .live is "" (not open in a terminal) unless d has "live" ("busy", "idle" or "open")
         """
         self.starred = False
+        self.live = ""
         self.__dict__.update(d)
         self.project = os.path.basename(self.cwd.rstrip("/")) if self.cwd else "-"
         if not self.title:
@@ -1445,18 +1531,18 @@ class Theme(object):
     # Claude Code's theme as xterm-256 color numbers (the nearest cube/grey entry to each RGB).
     # Keys: brand (Claude orange, assistant name / Claude Code tag), codex (Codex tag),
     # secondary (muted text: dates, metadata, tool results), tool (tool-call marker),
-    # star (starred rows), select_fg / select_bg (selected row), prompt_bg (band behind your
+    # star (starred rows), live (open-session marker), select_fg / select_bg (selected row), prompt_bg (band behind your
     # messages), head_bg (header and footer bars), hl_fg / hl_bg (search-match highlight),
     # code (inline code and fenced code blocks in assistant replies).
     PALETTES: Dict[str, Dict[str, int]] = {
         # Source RGBs: brand 215,119,87; secondary 153,153,153; tool/success 78,186,101;
         # star/warning 255,193,7; select_fg 177,185,249; prompt_bg 55,55,55.
-        "dark": {"brand": 173, "codex": 74, "secondary": 246, "tool": 71, "star": 214,
+        "dark": {"brand": 173, "codex": 74, "secondary": 246, "tool": 71, "star": 214, "live": 71,
                  "select_fg": 147, "select_bg": 239, "prompt_bg": 237, "head_bg": 237,
                  "hl_fg": 16, "hl_bg": 214, "code": 153},
         # Source RGBs: brand 215,119,87; secondary 102,102,102; tool/success 44,122,57;
         # star/warning 150,108,30; select_fg 87,105,247; prompt_bg 240,240,240.
-        "light": {"brand": 173, "codex": 31, "secondary": 242, "tool": 28, "star": 172,
+        "light": {"brand": 173, "codex": 31, "secondary": 242, "tool": 28, "star": 172, "live": 28,
                   "select_fg": 63, "select_bg": 252, "prompt_bg": 254, "head_bg": 254,
                   "hl_fg": 16, "hl_bg": 214, "code": 25},
     }
@@ -1655,7 +1741,7 @@ class Theme(object):
         style attributes bold, italic (underline where curses has no A_ITALIC), code and link
         (dim is shared); "code" is cyan in the basic theme and the palette's code color in the
         claude theme, and monochrome terminals fall back to bold, dim and underline. It also holds the session-list row variants: cc, cx, star,
-        dim for plain rows and the same with a "stripe_" or "sel_" prefix (plus bare "stripe" / "sel" for the row's
+        live, dim for plain rows and the same with a "stripe_" or "sel_" prefix (plus bare "stripe" / "sel" for the row's
         own background) for every other row and the selected row.
 
         Example: on a basic color terminal -> self.attrs["cc"] == color_pair(1) | A_BOLD and
@@ -1669,7 +1755,7 @@ class Theme(object):
              "cc": curses.A_BOLD, "cx": curses.A_UNDERLINE, "user": curses.A_BOLD,
              "asst": curses.A_BOLD, "hl": curses.A_REVERSE | curses.A_BOLD,
              "title": curses.A_BOLD, "tool": curses.A_DIM, "result": curses.A_DIM,
-             "meta": 0, "head": curses.A_REVERSE, "star": curses.A_BOLD,
+             "meta": 0, "head": curses.A_REVERSE, "star": curses.A_BOLD, "live": curses.A_BOLD,
              # Markdown: row kinds (heading, code, quote, table) and inline span styles
              # (bold, italic, code, link; dim is shared with the kind above).
              "italic": italic, "code": curses.A_BOLD, "link": curses.A_UNDERLINE,
@@ -1696,14 +1782,15 @@ class Theme(object):
                     return curses.color_pair(next_pair[0] - 1)
 
                 def row_set(prefix: str, row_bg: int, base: int, cc: int, cx: int,
-                            star: int, dim: int) -> None:
+                            star: int, live: int, dim: int) -> None:
                     """Store the list-row attributes for one row background: attrs[prefix] (the
-                    row itself) and prefix_cc / _cx / _star / _dim, each fg on row_bg.
-                    Example: row_set("sel", 239, base_fg, 173, 74, 214, 246)."""
+                    row itself) and prefix_cc / _cx / _star / _live / _dim, each fg on row_bg.
+                    Example: row_set("sel", 239, base_fg, 173, 74, 214, 71, 246)."""
                     attrs[prefix] = pair(base, row_bg)
                     attrs[prefix + "_cc"] = pair(cc, row_bg) | curses.A_BOLD
                     attrs[prefix + "_cx"] = pair(cx, row_bg) | curses.A_BOLD
                     attrs[prefix + "_star"] = pair(star, row_bg) | curses.A_BOLD
+                    attrs[prefix + "_live"] = pair(live, row_bg) | curses.A_BOLD
                     attrs[prefix + "_dim"] = pair(dim, row_bg)
 
                 stripe = self._stripe(curses.COLORS)
@@ -1717,11 +1804,12 @@ class Theme(object):
                     attrs["head"] = pair(curses.COLOR_WHITE, curses.COLOR_BLUE) | curses.A_BOLD
                     attrs["code"] = pair(curses.COLOR_CYAN, bg)
                     attrs["star"] = pair(curses.COLOR_YELLOW, bg) | curses.A_BOLD
+                    attrs["live"] = pair(curses.COLOR_GREEN, bg) | curses.A_BOLD
                     # Shaded variants for every other session-list row, so long rows are easy
                     # to follow across a wide screen.
                     if stripe is not None:
                         row_set("stripe", stripe, fg, curses.COLOR_GREEN, curses.COLOR_MAGENTA,
-                                curses.COLOR_YELLOW, fg)
+                                curses.COLOR_YELLOW, curses.COLOR_GREEN, fg)
                         attrs["stripe_dim"] |= curses.A_DIM
                 else:
                     p = palette
@@ -1734,25 +1822,27 @@ class Theme(object):
                     attrs["meta"] = attrs["dim"] = attrs["result"] = secondary
                     attrs["tool"] = pair(p["tool"], bg)
                     attrs["star"] = pair(p["star"], bg) | curses.A_BOLD
+                    attrs["live"] = pair(p["live"], bg) | curses.A_BOLD
                     attrs["hl"] = pair(p["hl_fg"], p["hl_bg"])
                     attrs["head"] = pair(fg, p["head_bg"]) | curses.A_BOLD
                     attrs["prompt"] = pair(fg, p["prompt_bg"])
                     attrs["code"] = pair(p["code"], bg)
                     attrs["quote"] = secondary | (italic if has_italic else 0)
                     if stripe is not None:
-                        row_set("stripe", stripe, fg, p["brand"], p["codex"], p["star"], p["secondary"])
+                        row_set("stripe", stripe, fg, p["brand"], p["codex"], p["star"],
+                                p["live"], p["secondary"])
                     row_set("sel", p["select_bg"], p["select_fg"], p["brand"], p["codex"],
-                            p["star"], p["secondary"])
+                            p["star"], p["live"], p["secondary"])
                     attrs["sel"] |= curses.A_BOLD
         except curses.error:
             pass
         # Without a stripe color, odd rows look like the even ones.
         attrs.setdefault("stripe", 0)
-        for name in ("cc", "cx", "star", "dim"):
+        for name in ("cc", "cx", "star", "live", "dim"):
             attrs.setdefault("stripe_" + name, attrs[name])
         # The basic theme (and any failure above) marks the selected row with reverse video.
         attrs.setdefault("sel", curses.A_REVERSE)
-        for name in ("cc", "cx", "star", "dim"):
+        for name in ("cc", "cx", "star", "live", "dim"):
             attrs.setdefault("sel_" + name, attrs[name] | curses.A_REVERSE)
         return attrs
 
@@ -1947,7 +2037,9 @@ class SessionIndex(object):
         Codex titles from session_index.jsonl are applied here at load time, after the
         cache, rather than stored in it: that file changes independently of the rollouts,
         so caching its names would leave them stale. Stars (stars.json, see StarStore.read()) are
-        applied the same way: read once per call and set as Session.starred.
+        applied the same way: read once per call and set as Session.starred. So are the sessions
+        open in a terminal (Source.live_sessions()), set as Session.live; the index never
+        stores either.
 
         Args:
             progress: If True, print an "indexing N file(s)" notice to stderr when files need parsing.
@@ -1999,6 +2091,7 @@ class SessionIndex(object):
             self._write_cache(cp, merged)
         titles: Dict[str, Dict[str, str]] = {s.key: s.title_overrides() for s in SOURCE_LIST}
         stars = STARS.read()
+        live: Dict[str, Dict[str, str]] = {s.key: s.live_sessions() for s in SOURCE_LIST}
         for entry in entries.values():
             summary = dict(entry["summary"])
             override = titles.get(summary["source"], {}).get(summary["id"])
@@ -2007,6 +2100,8 @@ class SessionIndex(object):
             if summary["n_user"] + summary["n_asst"] == 0:
                 continue
             summary["starred"] = summary["id"] in stars
+            status = live.get(summary["source"], {}).get(summary["id"])
+            summary["live"] = "" if status is None else (status or "open")
             result.append(Session(summary))
         return result
 
@@ -2045,10 +2140,11 @@ INDEX = SessionIndex()
 
 class SessionFilter(object):
     """Which sessions the list shows and in what order: a search query, a source, a project,
-    a starred-only switch, and a sort mode."""
+    a starred-only switch, an open-only switch, and a sort mode."""
 
     def __init__(self, query: str = "", source: str = "all", project: Optional[str] = None,
-                 starred_only: bool = False, sort: str = "last") -> None:
+                 starred_only: bool = False, sort: str = "last",
+                 live_only: bool = False) -> None:
         """
         Args:
             query: Whitespace-separated terms; all must match. "" matches everything.
@@ -2056,6 +2152,7 @@ class SessionFilter(object):
             project: Exact working directory to require, or None for any.
             starred_only: True to keep only starred sessions.
             sort: "last" sorts by last activity; any other value sorts by start time.
+            live_only: True to keep only sessions that are open in a terminal.
 
         Example: SessionFilter("fix", "claude") -> .query == "fix", .project is None, .sort == "last"
         """
@@ -2063,6 +2160,7 @@ class SessionFilter(object):
         self.source = source
         self.project = project
         self.starred_only = starred_only
+        self.live_only = live_only
         self.sort = sort
 
     def terms(self) -> List[str]:
@@ -2080,7 +2178,7 @@ class SessionFilter(object):
         return term_regex(self.terms())
 
     def _matches(self, s: Session, terms: Optional[List[str]] = None) -> bool:
-        """Whether one session passes the source, project, starred and query filters.
+        """Whether one session passes the source, project, starred, open and query filters.
 
         The query terms must all appear (case-insensitive substring) in the session's title,
         project, cwd or transcript text.
@@ -2102,6 +2200,8 @@ class SessionFilter(object):
             return False
         if self.starred_only and not s.starred:
             return False
+        if self.live_only and not s.live:
+            return False
         if terms is None:
             terms = self.terms()
         if terms and not all(t in s.search_text for t in terms):
@@ -2122,6 +2222,7 @@ class SessionFilter(object):
             SessionFilter(source="codex").select([A, B]) -> [B]
             SessionFilter(project="/work/proj").select([A, B]) -> [A]
             SessionFilter(starred_only=True).select([A, B]) -> [B] if only B is starred
+            SessionFilter(live_only=True).select([A, B]) -> [A] if only A is open in a terminal
         """
         terms = self.terms()
         return [s for s in sessions if self._matches(s, terms)]
@@ -2154,7 +2255,7 @@ class SessionFilter(object):
         """The active filters as short header-bar parts, in a fixed order.
 
         Returns:
-            Parts such as ["source=Codex", "project=proj", "starred", "/fix"]; [] with no filters.
+            Parts such as ["source=Codex", "project=proj", "starred", "open", "/fix"]; [] with no filters.
 
         Examples:
             SessionFilter() -> []
@@ -2168,6 +2269,8 @@ class SessionFilter(object):
             parts.append("project=" + (os.path.basename(self.project.rstrip("/")) or "-"))
         if self.starred_only:
             parts.append("starred")
+        if self.live_only:
+            parts.append("open")
         if self.query:
             parts.append("/" + self.query)
         return parts
@@ -2832,6 +2935,9 @@ def render(s: Session, msgs: List[Msg], width: int, show_results: bool,
         A (lines, body_start) tuple: lines is a list of (text, kind, spans) rows; body_start is the index
         of the first row after the header.
 
+    A session that is open in a terminal gets one more meta line before the rule, such as
+    "Open:    in another terminal (busy)".
+
     Example: for a claude session "Fix bug" (id a1, cwd /work/proj, no branch) with messages
     [user "fix the bug", assistant "ok", tool "Read: /x"], width 40, show_results False ->
     lines (body_start == 6):
@@ -2856,6 +2962,8 @@ def render(s: Session, msgs: List[Msg], width: int, show_results: bool,
     lines.append(("Started: %s   Updated: %s" % (fmt_ts(s.first_ts), fmt_ts(s.last_ts)), "meta", ()))
     lines.append(("Messages: %d you, %d %s" % (s.n_user, s.n_asst, SOURCES[s.source].assistant_name.lower()),
                   "meta", ()))
+    if s.live:
+        add_wrapped("Open:    in another terminal" + ("" if s.live == "open" else " (%s)" % s.live), "meta")
     lines.append((rule_chars()[0] * min(width, 200), "dim", ()))
     body_start = len(lines)
     for msg in msgs:
@@ -3004,6 +3112,8 @@ KEY_BINDINGS: Tuple[KeyBinding, ...] = (
                _LIST),
     KeyBinding("list", "S", "toggle: only starred sessions", ("S",), "on_toggle_starred_only",
                _LIST),
+    KeyBinding("list", "o", "toggle: only sessions open in a terminal", ("o",),
+               "on_toggle_live_only", _LIST),
     KeyBinding("list", "s", "sort: last activity / start time", ("s",), "on_toggle_sort", _LIST),
     KeyBinding("list", "l", "layout: side by side / stacked / list only", ("l",),
                "on_toggle_split", _LIST),
@@ -3454,6 +3564,7 @@ class App(object):
             no filters -> "none"
             source "claude", project "/work/proj", query "fix" -> "source=Claude Code project=proj /fix"
             starred_only with query "fix" -> "starred /fix"
+            live_only -> "open"
         """
         parts = self.filter.describe()
         return " ".join(parts) if parts else "none"
@@ -3525,22 +3636,23 @@ class App(object):
             self.screen.put(lay["sep"], 0, hz * (w - 1), self.screen.attrs["dim"])
         self._draw_preview(lay["prev"], pat)
         self.screen.fill(h - 1, self.screen.attrs["head"])
-        foot = self.status or (" j/k move  / filter  Tab source  p project  * star  S starred  s sort  "
+        foot = self.status or (" j/k move  / filter  Tab source  p project  * star  S starred  o open  s sort  "
                                "t results  u mine  Enter view  r resume  e edit+resume  y copy  R rescan  ? help  q quit")
         self.screen.put(h - 1, 0, clip(foot, w - 1), self.screen.attrs["head"])
         scr.refresh()
 
     def _draw_list(self, box: Box, pat: Optional[Pattern[str]]) -> None:
         """Draw the session rows into box, scrolling so the selection stays visible. Each row is
-        "date  star  tag  project  title", with the selected row highlighted (reverse video in the basic theme), every other row on a
+        "date  star open  tag  project  title", with the selected row highlighted (reverse video in the basic theme), every other row on a
         slightly different background (Theme._stripe), and filter matches highlighted.
 
         Args:
             box: The (y, x, height, width) region to draw in.
             pat: Regex for highlighting filter matches, or None.
 
-        Example: row for a starred Claude session -> "2025-03-01 10:00 * CC proj   Fix the bug"
-        (an unstarred one has a blank in the star column); with no
+        Example: row for a starred Claude session that is open in a terminal ->
+        "2025-03-01 10:00 *● CC proj   Fix the bug" (a blank in the star column if unstarred, a
+        blank in the next one if not open; "o" instead of "●" without UTF-8); with no
         matching sessions the first row reads "(no matching sessions)".
         """
         y0, x0, bh, bw = box
@@ -3575,7 +3687,9 @@ class App(object):
             x += DATE_COL_WIDTH
             if s.starred:
                 self.screen.put(y, x, "*", self.screen.attrs[pre + "star"])
-            x += STAR_COL_WIDTH
+            if s.live:
+                self.screen.put(y, x + 1, live_marker(), self.screen.attrs[pre + "live"])
+            x += MARK_COL_WIDTH
             self.screen.put(y, x, SOURCES[s.source].tag, tag_attr)
             x += TAG_COL_WIDTH
             self.screen.text(y, x, pad(s.project, projw), projw, extra, pat)
@@ -3795,6 +3909,15 @@ class App(object):
         self._refilter()
         self.status = " showing %s" % ("only starred sessions" if self.filter.starred_only else "all sessions")
 
+    def on_toggle_live_only(self) -> None:
+        """o: toggle listing only sessions open in a terminal, and say so in the status line.
+
+        Example: live_only False -> True and the view holds just the open sessions
+        """
+        self.filter.live_only = not self.filter.live_only
+        self._refilter()
+        self.status = " showing %s" % ("only open sessions" if self.filter.live_only else "all sessions")
+
     def toggle_star(self, s: Session) -> None:
         """Flip the star on s: write stars.json, update s.starred and report in the status line.
         If the starred-only filter is on, refilter so an unstarred session leaves the list.
@@ -3943,15 +4066,25 @@ class App(object):
 
         Returns:
             True if s was chosen (self.resume is set, and self.resume_override if edited);
-            False if its cwd is gone or the edit was cancelled (status explains why).
+            False if its cwd is gone, the user declined to resume a session that is open in
+            another terminal, or the edit was cancelled (status explains why).
 
         Examples: edit=False, cwd exists -> resume == s, returns True;
             edit=True, user enters "claude --resume a1 --model opus" -> resume == s,
             resume_override == ["claude", "--resume", "a1", "--model", "opus"], returns True;
             edit=True and Esc -> returns False, status == " resume cancelled"
+            s open in another terminal and the user answers "n" (or just Enter) -> returns False,
+            status == " resume cancelled"; answering "y" goes on as above
         """
         if not self._can_resume(s):
             return False
+        if s.live:
+            answer, ok = self.screen.prompt(
+                "session is open in another terminal; resume anyway? (y/N) ", "",
+                redraw=self._draw if redraw else None)
+            if not ok or answer.strip().lower() not in ("y", "yes"):
+                self.status = " resume cancelled"
+                return False
         if edit:
             argv = self._edit_resume_command(s, redraw)
             if argv is None:
@@ -4169,7 +4302,7 @@ class Viewer(object):
             w: Screen width in columns.
 
         Example: 40-line transcript, h=12 (10 body rows), query "bug" with 3 hits, offset 10 ->
-        title bar " CC Fix bug  hit 1/3" (" CC * Fix bug ..." if starred), body shows lines 10-19, footer ends with "[50%]".
+        title bar " CC Fix bug  hit 1/3" (" CC * Fix bug ..." if starred, " CC ● Fix bug ..." if open in a terminal), body shows lines 10-19, footer ends with "[50%]".
         """
         app = self._app
         terms = terms_of(self._query)
@@ -4189,7 +4322,8 @@ class Viewer(object):
         pat = term_regex(terms)
         self._screen.scr.erase()
         self._screen.fill(0, self._screen.attrs["head"])
-        title = clip(("* " if self._session.starred else "") + self._session.title, max(0, w - 40))
+        title = clip(("* " if self._session.starred else "") + (live_marker() + " " if self._session.live else "")
+                     + self._session.title, max(0, w - 40))
         hit_text = ("hit %d/%d" % (self._hit_index + 1, len(self._hits))) if self._hits else \
             ("no hits" if terms else "")
         tag = SOURCES[self._session.source].tag
@@ -4315,7 +4449,7 @@ def run_tui(query: str, source: Optional[str] = None) -> int:
 # ---------------------------------------------------------------- CLI
 
 def cmd_list(sessions: List[Session], query: str, source: Optional[str],
-             starred_only: bool = False) -> int:
+             starred_only: bool = False, live_only: bool = False) -> int:
     """Print matching sessions newest first, one tab-separated line each: date, source, id,
     project, title. Returns 0.
 
@@ -4324,13 +4458,15 @@ def cmd_list(sessions: List[Session], query: str, source: Optional[str],
         query: Search terms; "" lists everything.
         source: "claude", "codex" or None for both.
         starred_only: True to list only starred sessions (the columns do not change).
+        live_only: True to list only sessions open in a terminal (Claude Code only).
 
     Returns:
         Exit code 0.
 
     Example: stdout gets "2025-03-01 10:00\\tclaude\\ta1\\tproj\\tFix bug\\n" for a1.
     """
-    for s in SessionFilter(query, source or "all", starred_only=starred_only).apply(sessions):
+    for s in SessionFilter(query, source or "all", starred_only=starred_only,
+                          live_only=live_only).apply(sessions):
         row = (fmt_ts(s.last_ts), s.source, s.id, s.project, s.title)
         sys.stdout.write("\t".join(one_line(c) for c in row) + "\n")
     return 0
@@ -4473,7 +4609,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     """Build the command-line parser for ai-sessions.
 
     Returns:
-        The ArgumentParser with the query, --list, --starred, --search, --source, --show, --star,
+        The ArgumentParser with the query, --list, --starred, --open, --search, --source, --show, --star,
         --unstar, --star-status, --tools, --mine, --claude-cmd and --codex-cmd options.
 
     Example: build_arg_parser().parse_args(["--list", "fix"]).query -> ["fix"]
@@ -4489,6 +4625,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--source", choices=tuple(s.key for s in SOURCE_LIST), help="restrict to one source")
     ap.add_argument("--show", metavar="ID", help="print a transcript (id or unique prefix)")
     ap.add_argument("--starred", action="store_true", help="with --list: only starred sessions")
+    ap.add_argument("--open", action="store_true",
+                    help="with --list: only sessions open in a terminal now (Claude Code only)")
     star = ap.add_mutually_exclusive_group()
     star.add_argument("--star", metavar="ID", nargs="?", const="",
                       help="star a session (id or unique prefix); without ID, the session "
@@ -4547,6 +4685,8 @@ def main() -> int:
         ap.error("--star/--unstar/--star-status cannot be combined with --list or --show")
     if args.starred and not args.list:
         ap.error("--starred requires --list")
+    if args.open and not args.list:
+        ap.error("--open requires --list")
     if star_ops:
         sessions = INDEX.load()
         if args.source:
@@ -4560,7 +4700,7 @@ def main() -> int:
         try:
             if args.show:
                 return cmd_show(sessions, args.show, args.tools, args.mine)
-            return cmd_list(sessions, q, args.source, args.starred)
+            return cmd_list(sessions, q, args.source, args.starred, args.open)
         except BrokenPipeError:
             try:
                 sys.stdout = None

@@ -28,7 +28,7 @@ One executable script (no `.py` suffix), in layers:
    and looked up by key in `SOURCES`. A source has display attributes (`tag`, `label`,
    `assistant_name`), resume settings (`default_cmd`, `resume_args`, `cmd_override`),
    `session_env_var`, and methods `_root`, `scan_root`, `discover`, `parse`,
-   `title_overrides`, `_resume_template` and `resume_argv`. `Source.parse` turns a JSONL
+   `title_overrides`, `live_sessions`, `_resume_template` and `resume_argv`. `Source.parse` turns a JSONL
    transcript into a `Summary` (index entry) and a list of `Msg` dicts; the type comments
    near the top of the script define both. Injected harness messages are dropped via each
    source's `NOISE`. Shared helpers (`_iter_json`, `_make_summary`, ...) are static/instance
@@ -41,10 +41,13 @@ One executable script (no `.py` suffix), in layers:
    `Source.title_overrides` (Codex's `session_index.jsonl`) are applied after the cache and
    never stored in it. Stars are user data in `$XDG_DATA_HOME/ai-sessions/stars.json`
    (`StarStore`, singleton `STARS`: `STARS.read()` / `STARS.set()`, which re-reads before
-   writing); they are applied in `INDEX.load` as `Session.starred`, not cached. The
+   writing); they are applied in `INDEX.load` as `Session.starred`, not cached. Likewise
+   `Source.live_sessions()` (Claude Code's `~/.claude/sessions/<pid>.json` markers, pid-checked)
+   is applied in `INDEX.load` as `Session.live` ("", "busy", "idle" or "open"), fresh each
+   call and not cached, so no `INDEX_VERSION` bump. The
    `skills/star-session` skill (Claude Code and Codex) calls `ai-sessions --star` /
    `--unstar` / `--star-status`, which find the current session via `CODEX_THREAD_ID` /
-   `CLAUDE_CODE_SESSION_ID`. `SessionFilter` (query, source, project, starred-only, sort) says
+   `CLAUDE_CODE_SESSION_ID`. `SessionFilter` (query, source, project, starred-only, open-only, sort) says
    which sessions the list shows and in what order; `App.filter` and `cmd_list` both use it.
 3. **Output**: `cmd_list` / `cmd_show` for plain text; `render` builds the transcript
    lines that `--show` and the TUI both use. A `Line` is `(text, kind, spans)`, where `spans`

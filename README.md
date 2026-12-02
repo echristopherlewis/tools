@@ -19,7 +19,19 @@ ai-sessions --star [ID]          # star a session (id or unique prefix; default:
 ai-sessions --unstar [ID]        # unstar it
 ai-sessions --star-status [ID]   # print "starred ..." or "not starred ..."
 ai-sessions --list --starred     # only starred sessions
+ai-sessions --list --open        # only sessions open in a terminal now (Claude Code only)
 ```
+
+Claude Code sessions that are running in a terminal right now are highlighted: a green
+`●` (`o` without a UTF-8 locale) after the star column in the list, an `Open:` line in the
+preview header (with `busy` / `idle` when known) and the same mark in the viewer's title bar.
+`o` shows only open sessions (`--list --open` does the same on the command line), and `R` rescans, which
+also refreshes which sessions are open. Resuming a session that is open elsewhere asks for
+confirmation first (`y` to go on, anything else cancels). Detection reads the
+`<pid>.json` files Claude Code keeps in `~/.claude/sessions` (the `sessions` directory next to the
+projects directory, so `AI_SESSIONS_CLAUDE_DIR=/x/projects` means `/x/sessions`) and ignores files whose process is no
+longer alive; it is an undocumented format, so unreadable files are skipped silently. Codex leaves no such
+marker, so only Claude Code sessions are detected. The state is computed on every load and never cached.
 
 Assistant replies are Markdown, and the browser (preview pane and full-screen
 viewer) and `--show` render it: headings, bullet and numbered lists, block quotes,
@@ -37,7 +49,7 @@ Environment:
 
 | Variable | Purpose |
 | --- | --- |
-| `AI_SESSIONS_CLAUDE_DIR` / `AI_SESSIONS_CODEX_DIR` | Transcript roots (defaults: `~/.claude/projects`, `~/.codex`) |
+| `AI_SESSIONS_CLAUDE_DIR` / `AI_SESSIONS_CODEX_DIR` | Transcript roots (defaults: `~/.claude/projects`, `~/.codex`); open Claude sessions are read from the sibling `sessions` directory (`~/.claude/sessions`) |
 | `AI_SESSIONS_CLAUDE_CMD` / `AI_SESSIONS_CODEX_CMD` | Resume command; `{id}` is replaced by the session id |
 | `AI_SESSIONS_STRIPE` | Background color (0-255) of every other session-list row, or `off` (default: a grey just off the terminal's background as reported by the terminal (OSC 11), else 236, or 255 when `COLORFGBG` reports a light background; 256-color terminals only) |
 | `AI_SESSIONS_THEME` | `claude` (default): Claude Code's 256-color palette, light or dark to match the terminal background; `basic`: the original 8-color look. Terminals with fewer than 256 colors always use `basic` |
