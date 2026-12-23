@@ -90,8 +90,12 @@ class Env(unittest.TestCase):
         env = {"AI_SESSIONS_CLAUDE_DIR": self.claude, "AI_SESSIONS_CODEX_DIR": self.codex,
                "XDG_CACHE_HOME": self.cache, "XDG_DATA_HOME": self.data, "TZ": "UTC"}
         p = mock.patch.dict(os.environ, env)
+        # time.localtime() only notices a changed TZ after tzset(). Cleanups run last to first,
+        # so this one runs after p.stop has put the original TZ back.
+        self.addCleanup(time.tzset)
         p.start()
         self.addCleanup(p.stop)
+        time.tzset()
         # This suite may itself run inside Claude Code or Codex.
         for k in ("AI_SESSIONS_CLAUDE_CMD", "AI_SESSIONS_CODEX_CMD",
                   "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
