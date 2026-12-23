@@ -12,7 +12,8 @@ Python 3.6+, no dependencies.
 
 ```sh
 ai-sessions                      # interactive browser (press ? for keys; click a row to select it)
-ai-sessions --list [terms...]    # tab-separated: date, source, id, project, title
+ai-sessions --list [terms...]    # tab-separated: date, source, id, project, title, subagent count
+ai-sessions --list --agents      # also each session's subagents, under it
 ai-sessions --list --search QUERY --source claude
 ai-sessions --show ID [--tools] [--mine]   # print a transcript (id or unique prefix)
 ai-sessions --star [ID]          # star a session (id or unique prefix; default: the current one)
@@ -62,6 +63,24 @@ Environment:
 | `XDG_DATA_HOME` | Location of the stars (`ai-sessions/stars.json`; default `~/.local/share`) |
 | `CODEX_THREAD_ID` | Set by Codex; the session `--star` / `--unstar` / `--star-status` act on without an ID (checked first) |
 | `CLAUDE_CODE_SESSION_ID` | Set by Claude Code; same, checked second (`--source` restricts to one) |
+
+## Subagents
+
+Subagents started by a Claude Code or Codex session are hidden by default. Every row in the list
+has a count of them after the `CC` / `CX` tag (`▸3`; a dim `0` when there are none). Press `a` to
+show the selected session's subagents under it (`▾3`), and again, on the session or on one of its
+subagents, to hide them; several sessions can be open at once. A subagent row has a title starting
+with `↳` and ending with the agent's type or name. Without a UTF-8 locale the markers are `+`,
+`-` and `>`.
+
+A search, `S` (starred) or `o` (open) also lists a session when only one of its subagents matches.
+The header counts sessions, not subagents. Subagents started by subagents are listed under the
+top-level session. A subagent whose parent session cannot be found is listed as a session of its
+own. A subagent can be previewed, viewed, shown (`--show ID`) and starred, but not resumed: `r`,
+`e` and `y` act on its parent session (and are refused if there is none). In its transcript the
+prompts are labelled `Parent:`. Claude subagents are read from
+`<project>/<session id>/subagents/agent-<id>.jsonl` (titled from the `.meta.json` beside it);
+Codex subagents are ordinary rollouts that name a parent thread.
 
 ## Starring
 

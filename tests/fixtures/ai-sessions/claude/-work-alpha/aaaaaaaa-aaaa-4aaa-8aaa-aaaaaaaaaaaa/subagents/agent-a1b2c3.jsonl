@@ -1,0 +1,2 @@
+{"type":"user","isSidechain":true,"agentId":"a1b2c3","sessionId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","cwd":"/work/alpha","gitBranch":"feature/x","timestamp":"2025-03-01T10:01:00.000Z","message":{"role":"user","content":"Look for the narwhal in the logs"}}
+{"type":"assistant","isSidechain":true,"agentId":"a1b2c3","sessionId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","cwd":"/work/alpha","gitBranch":"feature/x","timestamp":"2025-03-01T10:02:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"The narwhal is in line 7."}]}}

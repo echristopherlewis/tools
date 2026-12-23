@@ -2,6 +2,8 @@
 """ai-sessions: browse and search Claude Code and Codex CLI session transcripts.
 
 Interactive (curses) by default; --list and --show are plain-text, scriptable.
+Subagents (of Claude Code and Codex) are hidden under the session that started them: each listed
+session shows how many it has, and the a key (or --list --agents) shows them.
 Claude Code sessions running in some terminal, and Codex sessions loaded by its background
 service, are marked "open" (list, preview, viewer; --list --open and the o key show only those).
 --star / --unstar mark sessions as favorites and --star-status reports it; without an
@@ -45,6 +47,7 @@ Environment:
 # then Session objects, then filtered lists and rendered transcript Lines on the screen.
 #
 #   ~/.claude/projects/*/*.jsonl      ~/.codex/sessions/YYYY/MM/DD/*.jsonl
+#   (+ */*/subagents/agent-*.jsonl)   (subagents are rollouts there too)
 #                |                                   |
 #         +--------------+                    +-------------+
 #         | ClaudeSource |                    | CodexSource |
@@ -60,6 +63,7 @@ Environment:
 #   +-------------------------------------------+   read()   +-----------+
 #   | SessionIndex  (singleton INDEX)           |<-----------| StarStore |  stars.json
 #   |  load()          -> [Session]             |            | (STARS)   |
+#   |    subagents linked to their parents      |            |           |
 #   |    Summaries cached in index.json         |            +-----------+
 #   |  transcript(s)   -> [Msg]  (small LRU)    |
 #   +-------------------------------------------+
@@ -95,6 +99,8 @@ Environment:
 #       build the command that resumes a session.
 #   Session        One session as the UI sees it: the Summary's fields as attributes, plus
 #       project, starred, live and search_text; resume_argv() / resume_cmd() defer to its Source.
+#       A subagent is a Session too: parent_session points to the one that started it, whose
+#       agents list holds it (SessionIndex.load links them).
 #   Theme          Every color decision: terminal background detection, the list's row
 #       stripe, the palette, and the curses attribute table that App gives its Screen.
 #   StarStore      Starred session ids (user data, stars.json); SessionIndex.load marks
@@ -132,7 +138,7 @@ import termios
 import time
 import unicodedata
 from typing import (Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Pattern,
-                    Tuple)
+                    Set, Tuple)
 
 # A parsed transcript message: a dict with keys
 #   role  one of:
@@ -147,7 +153,9 @@ from typing import (Any, Callable, Dict, Iterator, List, NamedTuple, Optional, P
 Msg = Dict[str, Any]
 # One session's index entry (what is cached in index.json and what Session wraps).
 # Keys: source ("claude"/"codex"), id, path, cwd, branch, title, first_ts, last_ts,
-#       n_user, n_asst (message counts), blob (lowercased search text, capped).
+#       n_user, n_asst (message counts), blob (lowercased search text, capped),
+#       parent (the parent session's id for a subagent, "" for a normal session),
+#       agent (a subagent's kind or name: Claude agentType, Codex nickname or role; else "").
 # INDEX_VERSION must be bumped whenever these keys or their meaning change, so
 # stale caches are discarded instead of being misread.
 Summary = Dict[str, Any]
@@ -174,7 +182,7 @@ Box = Tuple[int, int, int, int]
 # before curses initializes, and we respect a user-provided value.
 os.environ.setdefault("ESCDELAY", "25")
 
-INDEX_VERSION = 2          # bump when Summary keys/meaning change (see Summary above)
+INDEX_VERSION = 3          # bump when Summary keys/meaning change (see Summary above)
 BLOB_CAP = 200000          # max chars of lowercased search text kept per session
 RESULT_CAP = 4000          # max chars kept per tool result
 TITLE_MAX = 100            # titles derived from a first prompt are cut to this length
@@ -185,6 +193,7 @@ TRANSCRIPT_CACHE_SIZE = 6  # parsed transcripts kept in memory (LRU)
 DATE_COL_WIDTH = 17        # "YYYY-MM-DD HH:MM" plus a space, in the session list
 MARK_COL_WIDTH = 3         # star, open-in-a-terminal marker and a space in the session list, before the tag
 TAG_COL_WIDTH = 3          # "CC " / "CX " in the session list
+AGENT_COL_WIDTH = 5        # subagent count ("▸3") plus a space, after the tag in the session list
 SIDE_BY_SIDE_MIN_COLS = 100  # at least this wide: list | preview, else list over preview
 # ISO-8601-ish timestamps with optional fraction and Z / +hh:mm / +hhmm offset.
 TS_RE: Pattern[str] = re.compile(
@@ -340,6 +349,17 @@ def live_marker() -> str:
     Examples: with a UTF-8 locale -> "●"; with an ASCII locale -> "o"
     """
     return "●" if utf8_locale() else "o"
+
+
+def agent_glyphs() -> Tuple[str, str, str]:
+    """(collapsed marker, expanded marker, subagent title prefix): UTF-8 glyphs, else ASCII.
+
+    Returns:
+        A (collapsed, expanded, prefix) triple of strings.
+
+    Examples: with a UTF-8 locale -> ("▸", "▾", "↳ "); with an ASCII locale -> ("+", "-", "> ")
+    """
+    return ("▸", "▾", "↳ ") if utf8_locale() else ("+", "-", "> ")
 
 
 def pid_alive(pid: int) -> bool:
@@ -845,7 +865,7 @@ class Source(object):
 
     def _make_summary(self, sid: str, path: str, cwd: Optional[str], branch: Optional[str],
                      title: Optional[str], first_ts: Optional[float], last_ts: Optional[float],
-                     msgs: List[Msg]) -> Summary:
+                     msgs: List[Msg], parent: str = "", agent: str = "") -> Summary:
         """Build the index Summary from parsed fields and messages.
 
         Args:
@@ -857,6 +877,8 @@ class Source(object):
             first_ts: Epoch seconds of the first message, or None.
             last_ts: Epoch seconds of the last message, or None.
             msgs: The parsed Msg list, used for the message counts and the search blob.
+            parent: For a subagent, the parent session's id; "" for a normal session.
+            agent: For a subagent, its kind or name; "" otherwise.
 
         Returns:
             The Summary dict. Missing text fields become ""; missing timestamps fall back to the file's
@@ -866,7 +888,7 @@ class Source(object):
         1.0, 2.0, [user "fix the bug", assistant "ok", tool Read]) ->
         {"source": "claude", "id": "abc", "path": "/p/abc.jsonl", "cwd": "/work/proj",
         "branch": "", "title": "Fix bug", "first_ts": 1.0, "last_ts": 2.0, "n_user": 1,
-        "n_asst": 1, "blob": "fix the bug\\nok\\nread"}
+        "n_asst": 1, "blob": "fix the bug\\nok\\nread", "parent": "", "agent": ""}
         """
         n_user = sum(1 for m in msgs if m["role"] == "user")
         n_asst = sum(1 for m in msgs if m["role"] == "assistant")
@@ -894,11 +916,13 @@ class Source(object):
             "source": self.key, "id": sid, "path": path, "cwd": cwd or "", "branch": branch or "",
             "title": one_line(title or ""), "first_ts": first_ts or mtime, "last_ts": last_ts or first_ts or mtime,
             "n_user": n_user, "n_asst": n_asst, "blob": "\n".join(blob)[:BLOB_CAP].lower(),
+            "parent": parent, "agent": one_line(agent),
         }
 
 
 class ClaudeSource(Source):
-    """Claude Code: ~/.claude/projects/<project-dir>/<uuid>.jsonl transcripts."""
+    """Claude Code: ~/.claude/projects/<project-dir>/<uuid>.jsonl transcripts, with each
+    session's subagents in <project-dir>/<uuid>/subagents/agent-<id>.jsonl."""
     key = "claude"
     tag = "CC"
     label = "Claude Code"
@@ -976,7 +1000,8 @@ class ClaudeSource(Source):
         return self._root()
 
     def discover(self) -> List[str]:
-        """List the transcripts: <root>/<project-dir>/*.jsonl.
+        """List the transcripts: <root>/<project-dir>/*.jsonl, plus the subagent transcripts
+        <root>/<project-dir>/<session id>/subagents/agent-*.jsonl.
 
         Returns:
             The transcript paths found.
@@ -997,9 +1022,56 @@ class ClaudeSource(Source):
                 for f in os.scandir(d.path):
                     if f.name.endswith(".jsonl") and f.is_file():
                         found.append(f.path)
+                    elif f.is_dir():
+                        found.extend(self._discover_agents(os.path.join(f.path, "subagents")))
             except OSError:
                 pass
         return found
+
+    @staticmethod
+    def _discover_agents(subagents_dir: str) -> List[str]:
+        """List the subagent transcripts directly in one session's "subagents" directory.
+        Other files and directories there (meta.json, model-calls/, ...) are ignored.
+
+        Args:
+            subagents_dir: Path of a <session id>/subagents directory; it need not exist.
+
+        Returns:
+            The paths of its agent-*.jsonl files; [] if the directory cannot be read.
+
+        Example: a directory holding agent-a1.jsonl, agent-a1.meta.json and model-calls/ ->
+        [".../subagents/agent-a1.jsonl"]
+        """
+        try:
+            return [f.path for f in os.scandir(subagents_dir)
+                    if f.name.startswith("agent-") and f.name.endswith(".jsonl") and f.is_file()]
+        except OSError:
+            return []
+
+    @staticmethod
+    def _read_agent_meta(path: str) -> Tuple[str, str]:
+        """Read what the meta.json next to a subagent transcript says about the subagent.
+
+        Args:
+            path: Path of the subagent's agent-<id>.jsonl.
+
+        Returns:
+            An (agent type, description) pair from agent-<id>.meta.json; each is "" if the file is
+            missing or corrupt, or the value is missing or not a string.
+
+        Example: meta.json {"agentType": "general-purpose", "description": "Audit tests"} ->
+        ("general-purpose", "Audit tests"); no meta.json -> ("", "")
+        """
+        try:
+            with open(path[:-len(".jsonl")] + ".meta.json", encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            return "", ""
+        if not isinstance(meta, dict):
+            return "", ""
+        kind, description = meta.get("agentType"), meta.get("description")
+        return (kind.strip() if isinstance(kind, str) else "",
+                description.strip() if isinstance(description, str) else "")
 
     @staticmethod
     def _content_blocks(content: Any) -> Optional[List[Any]]:
@@ -1119,8 +1191,9 @@ class ClaudeSource(Source):
                              "input": {"file_path": "/x"}}]}}
 
         Skipped on purpose:
-          * isSidechain records: subagent transcripts interleaved in the file; they are not
-            the conversation with you.
+          * isSidechain records, in a session's own file: subagent records interleaved in it;
+            they are not the conversation with you. (A subagent transcript consists of nothing
+            else, so there they are kept.)
           * isMeta records: synthetic messages the harness adds. Their cwd/branch are
             still harvested, but not their text or timestamps.
           * gitBranch "HEAD": a detached HEAD, which says nothing about the branch.
@@ -1133,9 +1206,13 @@ class ClaudeSource(Source):
         summary > the first real prompt (shortened to TITLE_MAX). Later records of the
         same title type replace earlier ones.
 
+        A file <parent id>/subagents/agent-<id>.jsonl is a subagent: its id is "agent-<id>", its
+        parent the directory above "subagents", and its agent type and (preferred) title come
+        from agent-<id>.meta.json (see _read_agent_meta()).
+
         Args:
-            path: Path of the Claude Code .jsonl transcript. The session id is its filename without
-                ".jsonl".
+            path: Path of the Claude Code .jsonl transcript (of a session or a subagent). The session
+                id is its filename without ".jsonl".
 
         Returns:
             A (summary, messages) tuple: summary is the index Summary (via Source._make_summary), messages is
@@ -1151,6 +1228,12 @@ class ClaudeSource(Source):
                                             {"role": "assistant", "text": "done", "ts": ...}])
         """
         sid = os.path.basename(path)[:-6]
+        parent = agent = description = ""
+        directory = os.path.dirname(path)
+        is_subagent = os.path.basename(directory) == "subagents" and sid.startswith("agent-")
+        if is_subagent:
+            parent = os.path.basename(os.path.dirname(directory))
+            agent, description = self._read_agent_meta(path)
         cwd: Optional[str] = None
         branch: Optional[str] = None
         custom: Optional[str] = None
@@ -1172,7 +1255,7 @@ class ClaudeSource(Source):
                 continue
             if rtype not in ("user", "assistant"):
                 continue
-            if record.get("isSidechain"):
+            if record.get("isSidechain") and not is_subagent:
                 continue
             if not cwd and isinstance(record.get("cwd"), str):
                 cwd = record["cwd"]
@@ -1195,9 +1278,11 @@ class ClaudeSource(Source):
             else:
                 msgs.extend(self._assistant_msgs(blocks, ts))
         first_prompt = next((m["text"] for m in msgs if m["role"] == "user"), None)
-        title = custom or ai_title or summary_title or (
+        title = description or custom or ai_title or summary_title or (
             one_line(first_prompt)[:TITLE_MAX] if first_prompt else None)
-        return self._make_summary(sid, path, cwd, branch, title, first_ts, last_ts, msgs), msgs
+        summary = self._make_summary(sid, path, cwd, branch, title, first_ts, last_ts, msgs,
+                                     parent, agent)
+        return summary, msgs
 
 
 class CodexSource(Source):
@@ -1379,6 +1464,40 @@ class CodexSource(Source):
                  and isinstance(block.get("text"), str) and block["text"].strip()]
         return "\n".join(texts).strip()
 
+    @staticmethod
+    def _subagent_info(meta: Dict[str, Any]) -> Tuple[str, str, str]:
+        """What a rollout's session_meta payload says about the subagent it belongs to. The
+        values are read from the payload itself, else from source.subagent.thread_spawn.
+
+        Args:
+            meta: The session_meta payload. "source" is a string for a normal session.
+
+        Returns:
+            A (parent session id, agent nickname or role, task name) triple, the task name being
+            the last component of agent_path. All "" when there is no parent (not a subagent).
+
+        Examples:
+            {"parent_thread_id": "p1", "agent_nickname": "Jason", "agent_path": "/root/check"}
+                -> ("p1", "Jason", "check")
+            {"source": {"subagent": {"thread_spawn": {"parent_thread_id": "p1",
+                "agent_role": "explorer"}}}} -> ("p1", "explorer", "")
+            {"source": "cli"} -> ("", "", "")
+        """
+        spawn: Any = meta.get("source")
+        for key in ("subagent", "thread_spawn"):
+            spawn = spawn.get(key) if isinstance(spawn, dict) else None
+        holders = [meta, spawn] if isinstance(spawn, dict) else [meta]
+
+        def value(key: str) -> str:
+            """The first non-empty string stored under key, else "". Example: value("x") -> ""."""
+            return next((h[key] for h in holders if isinstance(h.get(key), str) and h[key]), "")
+
+        parent = value("parent_thread_id")
+        if not parent:
+            return "", "", ""
+        task = value("agent_path").rstrip("/").split("/")[-1]
+        return parent, value("agent_nickname") or value("agent_role"), task
+
     def parse(self, path: str) -> Tuple[Summary, List[Msg]]:
         """Parse a Codex rollout (~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<uuid>.jsonl).
 
@@ -1399,6 +1518,11 @@ class CodexSource(Source):
 
         Skipped: other roles (developer/system), other record types, and user messages that
         are injected context (see CodexSource._user_noise: AGENTS.md text, <environment_context>...).
+
+        A subagent is an ordinary rollout whose session_meta names a parent thread (see
+        _subagent_info()); its title is the last component of its agent_path when it has one.
+        Only the first session_meta record counts (its "session_id" is the parent's id for a
+        subagent, so only "id" is used as the session's own).
 
         The id comes from session_meta when present. Otherwise it is the last 36 characters
         of the filename stem: rollout-<timestamp>-<uuid> always ends in a 36-char UUID.
@@ -1428,6 +1552,8 @@ class CodexSource(Source):
         first_ts: Optional[float] = None
         last_ts: Optional[float] = None
         msgs: List[Msg] = []
+        seen_meta = False
+        parent = agent = task = ""
         for record in self._iter_json(path):
             rtype = record.get("type")
             payload = record.get("payload")
@@ -1435,6 +1561,10 @@ class CodexSource(Source):
                 continue
             ts = parse_ts(record.get("timestamp"))
             if rtype == "session_meta":
+                if seen_meta:
+                    continue
+                seen_meta = True
+                parent, agent, task = self._subagent_info(payload)
                 if isinstance(payload.get("id"), str):
                     sid = payload["id"]
                 if isinstance(payload.get("cwd"), str):
@@ -1475,8 +1605,10 @@ class CodexSource(Source):
         # Title: the first user prompt, else the first assistant message.
         first_prompt = (next((m["text"] for m in msgs if m["role"] == "user"), None)
                         or next((m["text"] for m in msgs if m["role"] == "assistant"), None))
-        title = one_line(first_prompt)[:TITLE_MAX] if first_prompt else None
-        return self._make_summary(sid, path, cwd, branch, title, first_ts, last_ts, msgs), msgs
+        title = task or (one_line(first_prompt)[:TITLE_MAX] if first_prompt else None)
+        summary = self._make_summary(sid, path, cwd, branch, title, first_ts, last_ts, msgs,
+                                     parent, agent)
+        return summary, msgs
 
 
 SOURCE_LIST: Tuple[Source, ...] = (ClaudeSource(), CodexSource())   # order matters: claude first
@@ -1533,6 +1665,10 @@ class Session(object):
     search_text: str
     starred: bool
     live: str
+    parent: str                             # parent session id if this is a subagent, else ""
+    agent: str                              # a subagent's kind or name, else ""
+    agents: List["Session"]                 # this session's subagents, oldest first
+    parent_session: Optional["Session"]     # the listed session this subagent is shown under
 
     def __init__(self, d: Summary) -> None:
         """Build a Session from an index Summary dict, adding project, title fallback and search_text.
@@ -1544,10 +1680,16 @@ class Session(object):
         "blob": "Fix", ...}) -> .project == "proj", .title == "(untitled)",
         .search_text == "(untitled)\\nproj\\n/work/proj\\nfix"; with cwd "" -> .project == "-";
         .starred is False unless d has "starred" (SessionIndex.load sets it from stars.json);
-        .live is "" (not open in a terminal) unless d has "live" ("busy", "idle" or "open")
+        .live is "" (not open in a terminal) unless d has "live" ("busy", "idle" or "open");
+        .parent and .agent are "" unless d has them, .agents is [] and .parent_session None
+        (SessionIndex.load links subagents)
         """
         self.starred = False
         self.live = ""
+        self.parent = ""
+        self.agent = ""
+        self.agents = []
+        self.parent_session = None
         self.__dict__.update(d)
         self.project = os.path.basename(self.cwd.rstrip("/")) if self.cwd else "-"
         if not self.title:
@@ -1579,6 +1721,25 @@ class Session(object):
         cmd = " ".join(shell_quote(w) for w in self.resume_argv())
         return ("cd %s && %s" % (shell_quote(self.cwd), cmd)) if self.cwd else cmd
 
+
+
+def display_title(s: Session) -> str:
+    """The title as session rows show it (list and --list): a subagent shown under its parent
+    gets a prefix glyph and its agent name.
+
+    Args:
+        s: The session.
+
+    Returns:
+        s.title, or for a session with a parent_session the prefixed form.
+
+    Examples (UTF-8): a normal session "Fix bug" -> "Fix bug"; its subagent "Audit tests" of
+    agent "general-purpose" -> "↳ Audit tests (general-purpose)"; with agent "" -> "↳ Audit tests"
+    """
+    if s.parent_session is None:
+        return s.title
+    suffix = " (%s)" % s.agent if s.agent else ""
+    return agent_glyphs()[2] + s.title + suffix
 
 
 class Theme(object):
@@ -2110,13 +2271,15 @@ class SessionIndex(object):
         so caching its names would leave them stale. Stars (stars.json, see StarStore.read()) are
         applied the same way: read once per call and set as Session.starred. So are the sessions
         open in a terminal (Source.live_sessions()), set as Session.live; the index never
-        stores either.
+        stores either. Subagents are linked to their parents (see _link_subagents()) on every
+        call too.
 
         Args:
             progress: If True, print an "indexing N file(s)" notice to stderr when files need parsing.
 
         Returns:
             A list of Session objects (unsorted), omitting sessions with no user or assistant messages.
+            Subagents are in it too.
 
         Example: with one Claude transcript (user + assistant message) under
         AI_SESSIONS_CLAUDE_DIR and an empty cache -> [Session(source="claude", ...)], and
@@ -2174,7 +2337,42 @@ class SessionIndex(object):
             status = live.get(summary["source"], {}).get(summary["id"])
             summary["live"] = "" if status is None else (status or "open")
             result.append(Session(summary))
+        self._link_subagents(result)
         return result
+
+    @staticmethod
+    def _link_subagents(sessions: List[Session]) -> None:
+        """Attach every subagent to the session it is shown under, setting its parent_session
+        and adding it to that session's agents (oldest first).
+
+        Subagents started by subagents are flattened onto the top-level ancestor. A subagent
+        whose parent is not in the list (an orphan), or whose chain of parents loops, is left
+        alone, so it is listed as a session of its own and nothing disappears.
+
+        Args:
+            sessions: Freshly built sessions (empty agents, no parent_session); changed in place.
+                Parents are matched on (source, id).
+
+        Returns:
+            None.
+
+        Example: A, B (parent A), C (parent B), D (parent "gone") -> A.agents == [B, C],
+        B.parent_session is C.parent_session is A, D.parent_session is None
+        """
+        by_id = {(s.source, s.id): s for s in sessions}
+        for s in sessions:
+            top = s
+            visited = set()  # type: Set[str]
+            while (top.source, top.parent) in by_id and top.id not in visited:
+                visited.add(top.id)
+                top = by_id[(top.source, top.parent)]
+            if (top.source, top.parent) in by_id:
+                continue  # stopped on a loop
+            if top is not s:
+                s.parent_session = top
+                top.agents.append(s)
+        for s in sessions:
+            s.agents.sort(key=lambda a: (a.first_ts, a.id))
 
     def transcript(self, s: Session) -> List[Msg]:
         """Messages of a session, parsed on demand and kept in a small LRU cache.
@@ -2249,10 +2447,12 @@ class SessionFilter(object):
         return term_regex(self.terms())
 
     def _matches(self, s: Session, terms: Optional[List[str]] = None) -> bool:
-        """Whether one session passes the source, project, starred, open and query filters.
+        """Whether one top-level session passes the source, project, starred, open and query
+        filters.
 
-        The query terms must all appear (case-insensitive substring) in the session's title,
-        project, cwd or transcript text.
+        Source and project are tested on the session itself. Starred, open and the query are
+        each satisfied by the session or any of its subagents. The query terms must all appear
+        (case-insensitive substring) in one such member's title, project, cwd or transcript text.
 
         Args:
             s: The session to test.
@@ -2264,23 +2464,26 @@ class SessionFilter(object):
         Examples (A = claude "Fix bug" in /work/proj, B = codex "Add tests" in /work/other):
             SessionFilter("fix")._matches(A) -> True; SessionFilter("fix")._matches(B) -> False
             SessionFilter(source="codex")._matches(A) -> False
+            SessionFilter("audit")._matches(A) -> True if a subagent of A mentions "audit"
         """
         if self.source != "all" and s.source != self.source:
             return False
         if self.project is not None and s.cwd != self.project:
             return False
-        if self.starred_only and not s.starred:
+        family = [s] + s.agents
+        if self.starred_only and not any(m.starred for m in family):
             return False
-        if self.live_only and not s.live:
+        if self.live_only and not any(m.live for m in family):
             return False
         if terms is None:
             terms = self.terms()
-        if terms and not all(t in s.search_text for t in terms):
+        if terms and not any(all(t in m.search_text for t in terms) for m in family):
             return False
         return True
 
     def select(self, sessions: List[Session]) -> List[Session]:
-        """The sessions that match, in their original order.
+        """The top-level sessions that match, in their original order. Subagents linked to a
+        parent are never returned by themselves.
 
         Args:
             sessions: The sessions to filter.
@@ -2296,7 +2499,7 @@ class SessionFilter(object):
             SessionFilter(live_only=True).select([A, B]) -> [A] if only A is open in a terminal
         """
         terms = self.terms()
-        return [s for s in sessions if self._matches(s, terms)]
+        return [s for s in sessions if s.parent_session is None and self._matches(s, terms)]
 
     def _sorted(self, sessions: List[Session]) -> List[Session]:
         """Newest first, by last activity (sort "last") or by start time (any other sort).
@@ -3006,6 +3209,10 @@ def render(s: Session, msgs: List[Msg], width: int, show_results: bool,
         A (lines, body_start) tuple: lines is a list of (text, kind, spans) rows; body_start is the index
         of the first row after the header.
 
+    A session with subagents gets an "Agents:  <count>" meta line. A subagent gets "Agent:   <agent>"
+    (when known) and "Parent:  <id>  <title>" lines, its prompts are labelled "Parent:" instead
+    of "You:", and the message count says "parent" instead of "you".
+
     A session that is open in a terminal gets one more meta line before the rule, such as
     "Open:    in another terminal (busy)".
 
@@ -3031,8 +3238,16 @@ def render(s: Session, msgs: List[Msg], width: int, show_results: bool,
     if s.branch:
         add_wrapped("Branch:  " + s.branch, "meta")
     lines.append(("Started: %s   Updated: %s" % (fmt_ts(s.first_ts), fmt_ts(s.last_ts)), "meta", ()))
-    lines.append(("Messages: %d you, %d %s" % (s.n_user, s.n_asst, SOURCES[s.source].assistant_name.lower()),
-                  "meta", ()))
+    # A subagent's "user" prompts come from the agent that started it, not from you.
+    lines.append(("Messages: %d %s, %d %s" % (s.n_user, "parent" if s.parent else "you", s.n_asst,
+                                             SOURCES[s.source].assistant_name.lower()), "meta", ()))
+    if s.agents:
+        lines.append(("Agents:  %d" % len(s.agents), "meta", ()))
+    if s.parent:
+        if s.agent:
+            add_wrapped("Agent:   " + s.agent, "meta")
+        parent_title = "  " + s.parent_session.title if s.parent_session is not None else ""
+        add_wrapped("Parent:  " + s.parent + parent_title, "meta")
     if s.live:
         add_wrapped("Open:    in another terminal" + ("" if s.live == "open" else " (%s)" % s.live), "meta")
     lines.append((rule_chars()[0] * min(width, 200), "dim", ()))
@@ -3046,7 +3261,10 @@ def render(s: Session, msgs: List[Msg], width: int, show_results: bool,
         if role in ("user", "assistant"):
             if lines and lines[-1][0] != "":
                 lines.append(("", "text", ()))
-            who = "You:" if role == "user" else SOURCES[s.source].assistant_name + ":"
+            if role == "user":
+                who = "Parent:" if s.parent else "You:"
+            else:
+                who = SOURCES[s.source].assistant_name + ":"
             lines.append((who + ("  " + fmt_ts(msg["ts"], False) if msg.get("ts") else ""),
                           "user" if role == "user" else "asst", ()))
             if role == "user":
@@ -3177,6 +3395,8 @@ KEY_BINDINGS: Tuple[KeyBinding, ...] = (
     KeyBinding("list", "Esc", "clear the filter", ("ESC",), "on_clear_filter", _LIST),
     KeyBinding("list", "Tab", "source: all > Claude Code > Codex", ("TAB",), "on_cycle_source",
                _LIST),
+    KeyBinding("list", "a", "show / hide the session's subagents", ("a",),
+               "on_toggle_agents", _LIST),
     KeyBinding("list", "p", "toggle: only the selected session's project", ("p",),
                "on_toggle_project", _LIST),
     KeyBinding("list", "* 8", "star / unstar the selected session", ("*", "8"), "on_star",
@@ -3581,6 +3801,7 @@ class App(object):
         self.resume: Optional[Session] = None
         self.resume_override: Optional[List[str]] = None
         self._view: List[Session] = []
+        self._expanded: Set[str] = set()  # paths of the sessions whose subagents are shown
         self._preview_cache_key: Optional[Tuple[Any, ...]] = None
         self._preview_cache: Tuple[List[Line], int, List[int]] = ([], 0, [])
         self._preview_scroll_key: Optional[Tuple[Any, ...]] = None
@@ -3602,25 +3823,46 @@ class App(object):
 
     # -- state
     def _refilter(self, keep: bool = True) -> None:
-        """Recompute self._view from the query/source/project filters and the sort mode, reset the
-        scroll, and (when keep is true) keep the same session selected if it is still listed.
+        """Recompute self._view from the query/source/project filters and the sort mode, with the
+        subagents of expanded sessions right after their parent; reset the scroll, and (when keep
+        is true) keep the same session selected if it is still listed.
 
         Args:
             keep: If True (default), keep the currently selected session selected when it is still
-                in the new view; otherwise select the first row.
+                in the new view (for a subagent row that is gone, select its parent if listed);
+                otherwise select the first row.
 
         Example: view [A, B, C] with C selected (sel == 2), then query "c" leaves [C] ->
-        view == [C], sel == 0; with keep=False after a filter change -> sel == 0.
+        view == [C], sel == 0; with keep=False after a filter change -> sel == 0. With A
+        expanded and subagents A1, A2 -> view == [A, A1, A2, B, C].
         """
-        cur = self._view[self._sel].path if (keep and self._view and self._sel < len(self._view)) else None
-        self._view = self.filter.apply(self._all)
+        cur = self._current() if keep else None
+        self._view = []
+        for s in self.filter.apply(self._all):
+            self._view.append(s)
+            if s.path in self._expanded:
+                self._view.extend(s.agents)
         self._sel = 0
-        if cur:
-            for i, s in enumerate(self._view):
-                if s.path == cur:
-                    self._sel = i
-                    break
+        if cur is not None:
+            rows = {s.path: i for i, s in enumerate(self._view)}
+            if cur.path in rows:
+                self._sel = rows[cur.path]
+            elif cur.parent_session is not None:
+                self._sel = rows.get(cur.parent_session.path, 0)
         self._top = 0
+
+    def _top_level_count(self, sessions: List[Session]) -> int:
+        """How many of the sessions are not subagents shown under a parent.
+
+        Args:
+            sessions: Sessions to count.
+
+        Returns:
+            The count.
+
+        Example: [A, A's subagent, B] -> 2
+        """
+        return sum(1 for s in sessions if s.parent_session is None)
 
     def _current(self) -> Optional[Session]:
         return self._view[self._sel] if self._view and 0 <= self._sel < len(self._view) else None
@@ -3690,10 +3932,10 @@ class App(object):
             scr.refresh()
             return
         pat = self.filter.regex()
-        total = len(self._all)
+        total = self._top_level_count(self._all)
         self.screen.fill(0, self.screen.attrs["head"])
         hdr = " ai-sessions  %d/%d sessions  filter: %s  sort: %s%s" % (
-            len(self._view), total, self._filter_desc(),
+            self._top_level_count(self._view), total, self._filter_desc(),
             "last activity" if self.filter.sort == "last" else "start time",
             "  [results]" if self.show_results else "") + ("  [mine]" if self.mine_only else "")
         self.screen.put(0, 0, clip(hdr, w - 1), self.screen.attrs["head"])
@@ -3707,22 +3949,26 @@ class App(object):
             self.screen.put(lay["sep"], 0, hz * (w - 1), self.screen.attrs["dim"])
         self._draw_preview(lay["prev"], pat)
         self.screen.fill(h - 1, self.screen.attrs["head"])
-        foot = self.status or (" j/k move  / filter  Tab source  p project  * star  S starred  o open  s sort  "
+        foot = self.status or (" j/k move  / filter  Tab source  p project  a agents  * star  S starred  o open  s sort  "
                                "t results  u mine  Enter view  r resume  e edit+resume  y copy  R rescan  ? help  q quit")
         self.screen.put(h - 1, 0, clip(foot, w - 1), self.screen.attrs["head"])
         scr.refresh()
 
     def _draw_list(self, box: Box, pat: Optional[Pattern[str]]) -> None:
         """Draw the session rows into box, scrolling so the selection stays visible. Each row is
-        "date  star open  tag  project  title", with the selected row highlighted (reverse video in the basic theme), every other row on a
+        "date  star open  tag  agents  project  title" (agents: the subagent count with a marker
+        saying whether they are shown; a subagent row leaves it blank and prefixes its title, see
+        display_title()), with the selected row highlighted (reverse video in the basic theme), every other row on a
         slightly different background (Theme._stripe), and filter matches highlighted.
 
         Args:
             box: The (y, x, height, width) region to draw in.
             pat: Regex for highlighting filter matches, or None.
 
-        Example: row for a starred Claude session that is open in a terminal ->
-        "2025-03-01 10:00 *● CC proj   Fix the bug" (a blank in the star column if unstarred, a
+        Example: rows for a starred Claude session that is open in a terminal and its expanded
+        subagents ->
+        "2025-03-01 10:00 *● CC ▾1   proj   Fix the bug" and
+        "2025-03-01 10:01    CC      proj   ↳ Audit tests (general-purpose)" (a blank in the star column if unstarred, a
         blank in the next one if not open; "o" instead of "●" without UTF-8); with no
         matching sessions the first row reads "(no matching sessions)".
         """
@@ -3753,19 +3999,27 @@ class App(object):
             if cur or striped:
                 self.screen.put(y, x0, " " * (bw - 1), extra)
             tag_attr = self.screen.attrs[pre + ("cc" if s.source == "claude" else "cx")]
+            end = x0 + bw - 1  # columns from here on are outside the list; narrow lists cut there
             x = x0
-            self.screen.put(y, x, fmt_ts(s.last_ts if self.filter.sort == "last" else s.first_ts), self.screen.attrs[pre + "dim"])
+            when = fmt_ts(s.last_ts if self.filter.sort == "last" else s.first_ts)
+            self.screen.put(y, x, clip(when, end - x), self.screen.attrs[pre + "dim"])
             x += DATE_COL_WIDTH
             if s.starred:
-                self.screen.put(y, x, "*", self.screen.attrs[pre + "star"])
+                self.screen.put(y, x, clip("*", end - x), self.screen.attrs[pre + "star"])
             if s.live:
-                self.screen.put(y, x + 1, live_marker(), self.screen.attrs[pre + "live"])
+                self.screen.put(y, x + 1, clip(live_marker(), end - x - 1), self.screen.attrs[pre + "live"])
             x += MARK_COL_WIDTH
-            self.screen.put(y, x, SOURCES[s.source].tag, tag_attr)
+            self.screen.put(y, x, clip(SOURCES[s.source].tag, end - x), tag_attr)
             x += TAG_COL_WIDTH
-            self.screen.text(y, x, pad(s.project, projw), projw, extra, pat)
+            if s.parent_session is None:
+                collapsed, expanded = agent_glyphs()[:2]
+                marker = (expanded if s.path in self._expanded else collapsed) if s.agents else " "
+                count = clip(marker + str(len(s.agents)), min(AGENT_COL_WIDTH - 1, end - x))
+                self.screen.put(y, x, count, extra if s.agents else self.screen.attrs[pre + "dim"])
+            x += AGENT_COL_WIDTH
+            self.screen.text(y, x, pad(s.project, projw), min(projw, end - x), extra, pat)
             x += projw + 1
-            self.screen.text(y, x, s.title, bw - 1 - (x - x0), extra, pat)
+            self.screen.text(y, x, display_title(s), end - x, extra, pat)
 
     def _preview_lines(self, s: Session, width: int,
                       pat_terms: List[str]) -> Tuple[List[Line], int, List[int]]:
@@ -3783,7 +4037,8 @@ class App(object):
         Example: _preview_lines(s, 60, ["bug"]) -> ([("Fix bug", "title"), ...], 6, [8]);
         a second identical call returns the very same cached tuple.
         """
-        key = (s.path, s.last_ts, width, self.show_results, self.mine_only, tuple(pat_terms))
+        key = (s.path, s.last_ts, width, self.show_results, self.mine_only, tuple(pat_terms),
+               len(s.agents))
         if self._preview_cache_key == key:
             return self._preview_cache
         msgs = INDEX.transcript(s)
@@ -3921,7 +4176,8 @@ class App(object):
         self._refilter()
 
     def on_toggle_project(self) -> None:
-        """Restrict the list to the selected session's project (its cwd), or clear that restriction.
+        """Restrict the list to the selected session's project (its cwd; for a subagent row, the
+        parent's), or clear that restriction.
 
         Example: project None with a selected session in /work/proj -> project == "/work/proj";
         pressed again -> project is None. A selected session with no cwd leaves project None.
@@ -3929,9 +4185,43 @@ class App(object):
         s = self._current()
         if self.filter.project is not None:
             self.filter.project = None
-        elif s is not None and s.cwd:
-            self.filter.project = s.cwd
+        elif s is not None:
+            s = s.parent_session or s
+            self.filter.project = s.cwd or None
         self._refilter()
+
+    def on_toggle_agents(self) -> None:
+        """a: show or hide the selected session's subagents under it. On a subagent row, hide
+        them and select the parent. The list keeps its scroll position, except that it scrolls
+        far enough to show the new rows (as many as fit with the parent still visible).
+
+        Example: A with 3 subagents selected -> they are listed under A and status ==
+        " 3 subagents shown"; pressed again -> " subagents hidden"; a session without
+        subagents -> status == " no subagents"
+        """
+        s = self._current()
+        if s is None:
+            return
+        parent = s.parent_session or s
+        if not parent.agents:
+            self.status = " no subagents"
+            return
+        show = s is parent and parent.path not in self._expanded
+        if show:
+            self._expanded.add(parent.path)
+        else:
+            self._expanded.discard(parent.path)
+        top = self._top
+        self._refilter()
+        self._sel = next(i for i, row in enumerate(self._view) if row is parent)
+        if show:
+            count = len(parent.agents)
+            top = max(top, self._sel + count - self._list_height() + 1)
+            top = min(top, self._sel)
+            self.status = " %d subagent%s shown" % (count, "" if count == 1 else "s")
+        else:
+            self.status = " subagents hidden"
+        self._top = top
 
     def on_toggle_sort(self) -> None:
         """Switch the sort mode between last activity and start time, then refilter.
@@ -4021,11 +4311,11 @@ class App(object):
         """Reload all sessions from disk (picking up new or changed transcripts) and refilter.
 
         Example: after a new transcript appears, on_rescan() -> len(self._all) grows by 1 and
-        status == " rescanned: 11 sessions"
+        status == " rescanned: 11 sessions" (subagents are not counted)
         """
         self._all = INDEX.load()
         self._refilter()
-        self.status = " rescanned: %d sessions" % len(self._all)
+        self.status = " rescanned: %d sessions" % self._top_level_count(self._all)
 
     def on_open(self) -> bool:
         s = self._current()
@@ -4065,15 +4355,38 @@ class App(object):
         """Copy s's resume command to the clipboard, reporting the outcome in the status.
 
         Args:
-            s: The session whose resume command to copy.
+            s: The session whose resume command to copy (a subagent's parent's, see _resume_target).
 
         Example: with pbcopy available -> status == " copied via pbcopy: cd /work/proj && claude
         --resume a1"; with no clipboard tool -> status == " no clipboard tool found
         (pbcopy/wl-copy/xclip/xsel)"
         """
-        how = copy_clipboard(s.resume_cmd())
-        self.status = (" copied via %s: %s" % (how, s.resume_cmd())) if how \
+        target = self._resume_target(s)
+        if target is None:
+            return
+        how = copy_clipboard(target.resume_cmd())
+        self.status = (" copied via %s: %s" % (how, target.resume_cmd())) if how \
             else " no clipboard tool found (pbcopy/wl-copy/xclip/xsel)"
+
+    def _resume_target(self, s: Session) -> Optional[Session]:
+        """The session to resume for s. A subagent cannot be resumed by itself, so its parent is.
+
+        Args:
+            s: The session the user asked to resume.
+
+        Returns:
+            s, or a subagent's parent; None (with a status message) for a subagent whose parent
+            was not found.
+
+        Examples: a normal session -> itself; a subagent of A -> A; an orphan subagent -> None and
+        status == " parent session not found: cannot resume a subagent"
+        """
+        if s.parent_session is not None:
+            return s.parent_session
+        if s.parent:
+            self.status = " parent session not found: cannot resume a subagent"
+            return None
+        return s
 
     def _can_resume(self, s: Session) -> bool:
         """Resuming runs in the session's cwd; refuse (with a status message) if it is gone.
@@ -4131,13 +4444,14 @@ class App(object):
         letting the user edit the resume command.
 
         Args:
-            s: The session to resume.
+            s: The session to resume; for a subagent its parent is chosen instead (see
+                _resume_target).
             edit: True to let the user edit the command line first (e); False to use it as is (r).
             redraw: Passed to edit_resume_command; the viewer passes False.
 
         Returns:
             True if s was chosen (self.resume is set, and self.resume_override if edited);
-            False if its cwd is gone, the user declined to resume a session that is open in
+            False if it is a subagent without a parent, its cwd is gone, the user declined to resume a session that is open in
             another terminal, or the edit was cancelled (status explains why).
 
         Examples: edit=False, cwd exists -> resume == s, returns True;
@@ -4147,8 +4461,10 @@ class App(object):
             s open in another terminal and the user answers "n" (or just Enter) -> returns False,
             status == " resume cancelled"; answering "y" goes on as above
         """
-        if not self._can_resume(s):
+        target = self._resume_target(s)
+        if target is None or not self._can_resume(target):
             return False
+        s = target
         if s.live:
             answer, ok = self.screen.prompt(
                 "session is open in another terminal; resume anyway? (y/N) ", "",
@@ -4520,9 +4836,10 @@ def run_tui(query: str, source: Optional[str] = None) -> int:
 # ---------------------------------------------------------------- CLI
 
 def cmd_list(sessions: List[Session], query: str, source: Optional[str],
-             starred_only: bool = False, live_only: bool = False) -> int:
+             starred_only: bool = False, live_only: bool = False,
+             show_agents: bool = False) -> int:
     """Print matching sessions newest first, one tab-separated line each: date, source, id,
-    project, title. Returns 0.
+    project, title, number of subagents. Subagents are not listed by themselves.
 
     Args:
         sessions: All sessions.
@@ -4530,16 +4847,21 @@ def cmd_list(sessions: List[Session], query: str, source: Optional[str],
         source: "claude", "codex" or None for both.
         starred_only: True to list only starred sessions (the columns do not change).
         live_only: True to list only sessions open in a terminal (Claude Code and Codex).
+        show_agents: True to print each listed session's subagents after it (title prefixed
+            as in the browser, see display_title(); count 0).
 
     Returns:
         Exit code 0.
 
-    Example: stdout gets "2025-03-01 10:00\\tclaude\\ta1\\tproj\\tFix bug\\n" for a1.
+    Example: stdout gets "2025-03-01 10:00\\tclaude\\ta1\\tproj\\tFix bug\\t1\\n" for a1, and
+    with show_agents then "...\\tclaude\\tagent-b2\\tproj\\t↳ Audit (general-purpose)\\t0\\n".
     """
     for s in SessionFilter(query, source or "all", starred_only=starred_only,
                           live_only=live_only).apply(sessions):
-        row = (fmt_ts(s.last_ts), s.source, s.id, s.project, s.title)
-        sys.stdout.write("\t".join(one_line(c) for c in row) + "\n")
+        for member in [s] + (s.agents if show_agents else []):
+            row = (fmt_ts(member.last_ts), member.source, member.id, member.project,
+                   display_title(member), str(len(member.agents)))
+            sys.stdout.write("\t".join(one_line(c) for c in row) + "\n")
     return 0
 
 
@@ -4680,7 +5002,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     """Build the command-line parser for ai-sessions.
 
     Returns:
-        The ArgumentParser with the query, --list, --starred, --open, --search, --source, --show, --star,
+        The ArgumentParser with the query, --list, --agents, --starred, --open, --search, --source, --show, --star,
         --unstar, --star-status, --tools, --mine, --claude-cmd and --codex-cmd options.
 
     Example: build_arg_parser().parse_args(["--list", "fix"]).query -> ["fix"]
@@ -4691,7 +5013,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     "With no --list/--show, launches a curses browser (? for keys).")
     ap.add_argument("query", nargs="*", help="initial filter (TUI) or search terms (with --list)")
     ap.add_argument("--list", action="store_true",
-                    help="print tab-separated rows: date, source, id, project, title")
+                    help="print tab-separated rows: date, source, id, project, title, "
+                         "number of subagents")
+    ap.add_argument("--agents", action="store_true",
+                    help="with --list: also print each session's subagents under it")
     ap.add_argument("--search", metavar="QUERY", help="with --list: only sessions matching QUERY")
     ap.add_argument("--source", choices=tuple(s.key for s in SOURCE_LIST), help="restrict to one source")
     ap.add_argument("--show", metavar="ID", help="print a transcript (id or unique prefix)")
@@ -4758,6 +5083,8 @@ def main() -> int:
         ap.error("--starred requires --list")
     if args.open and not args.list:
         ap.error("--open requires --list")
+    if args.agents and not args.list:
+        ap.error("--agents requires --list")
     if star_ops:
         sessions = INDEX.load()
         if args.source:
@@ -4771,7 +5098,7 @@ def main() -> int:
         try:
             if args.show:
                 return cmd_show(sessions, args.show, args.tools, args.mine)
-            return cmd_list(sessions, q, args.source, args.starred, args.open)
+            return cmd_list(sessions, q, args.source, args.starred, args.open, args.agents)
         except BrokenPipeError:
             try:
                 sys.stdout = None

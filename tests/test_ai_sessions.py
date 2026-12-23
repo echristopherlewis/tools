@@ -151,6 +151,9 @@ C_ID = "cccccccc-1111-4ccc-8ccc-cccccccccccc"
 D_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 X_ID = "11111111-1111-4111-8111-111111111111"
 Y_ID = "22222222-2222-4222-8222-222222222222"
+# Fixture subagents: AGENT_ID (Claude, of A) and SPAWN_ID (Codex, of X).
+AGENT_ID = "agent-a1b2c3"
+SPAWN_ID = "44444444-4444-4444-8444-444444444444"
 
 
 # ------------------------------------------------------------ parsing
@@ -296,7 +299,7 @@ class LoadSessions(Env):
     def test_visible_sessions(self) -> None:
         ss = self.sessions()
         # empty sessions (eeee..., 3333...) and the claude "memory" dir are omitted
-        self.assertEqual(sorted(ss), sorted([A_ID, B_ID, C_ID, D_ID, X_ID, Y_ID]))
+        self.assertEqual(sorted(ss), sorted([A_ID, B_ID, C_ID, D_ID, X_ID, Y_ID, AGENT_ID, SPAWN_ID]))
 
     def test_codex_title_from_index(self) -> None:
         ss = self.sessions()
@@ -319,14 +322,14 @@ class LoadSessions(Env):
     def test_first_load_parses_every_file_once(self) -> None:
         with mock.patch.object(ai, "parse_any", wraps=ai.parse_any) as pa:
             ai.INDEX.load()
-            # 5 claude files (memory/ is skipped) + 3 codex rollouts, empty ones included
-            self.assertEqual(pa.call_count, 8)
-        self.assertEqual(len(self.cache_files()), 8)
+            # 6 claude files (memory/ is skipped) + 4 codex rollouts, empty ones included
+            self.assertEqual(pa.call_count, 10)
+        self.assertEqual(len(self.cache_files()), 10)
 
     def test_cache_second_load_does_not_parse(self) -> None:
         ai.INDEX.load()
         with mock.patch.object(ai, "parse_any", wraps=ai.parse_any) as pa:
-            self.assertEqual(len(ai.INDEX.load()), 6)
+            self.assertEqual(len(ai.INDEX.load()), 8)
             self.assertEqual(pa.call_count, 0)
 
     def test_modified_file_is_reparsed(self) -> None:
@@ -386,7 +389,7 @@ class LoadSessions(Env):
         os.makedirs(os.path.join(self.cache, "ai-sessions"))
         with open(os.path.join(self.cache, "ai-sessions", "index.json"), "w") as f:
             f.write("{not json")
-        self.assertEqual(len(ai.INDEX.load()), 6)
+        self.assertEqual(len(ai.INDEX.load()), 8)
 
     def test_filter_and_sort(self) -> None:
         ss = list(self.sessions().values())
@@ -397,7 +400,7 @@ class LoadSessions(Env):
         self.assertEqual(ids(ai.SessionFilter("", "all", "/work/beta").select(ss)), sorted([C_ID, D_ID]))
         self.assertEqual(ai.SessionFilter("zzzz-nothing").select(ss), [])
         self.assertEqual(ids(ai.SessionFilter("zebra").select(ss)), [A_ID])  # transcript text
-        self.assertEqual([s.id for s in ai.SessionFilter()._sorted(ss)],
+        self.assertEqual([s.id for s in ai.SessionFilter().apply(ss)],
                          [D_ID, Y_ID, C_ID, X_ID, B_ID, A_ID])
 
 
@@ -418,7 +421,8 @@ class Cli(Env):
         rows = self.rows(self.run_cli("--list").stdout)
         self.assertEqual([r[2] for r in rows], [D_ID, Y_ID, C_ID, X_ID, B_ID, A_ID])
         self.assertEqual(rows[0], ["2025-03-04 08:01", "claude", D_ID, "beta",
-                                   "First prompt becomes the title with a second paragraph"])
+                                   "First prompt becomes the title with a second paragraph", "0"])
+        self.assertEqual([r[5] for r in rows], ["0", "0", "0", "1", "0", "1"])
         self.assertEqual(rows[3][:4], ["2025-03-02 09:30", "codex", X_ID, "codex-proj"])
         self.assertEqual(rows[3][4], "Quokka thread name")
 
@@ -440,6 +444,7 @@ class Cli(Env):
             "Branch:  feature/x",
             "Started: 2025-03-01 10:00   Updated: 2025-03-01 10:05",
             "Messages: 1 you, 2 claude",
+            "Agents:  1",
             ai.rule_chars()[0] * 100,
             "",
             "You:  10:00",
@@ -675,7 +680,7 @@ class LiveSessions(Env):
         self.write_live("%d.json" % os.getpid(), {"pid": os.getpid(), "sessionId": A_ID, "status": "idle"})
         rows = self.rows(self.run_cli("--list", "--open").stdout)
         self.assertEqual([r[2] for r in rows], [A_ID])
-        self.assertEqual(len(rows[0]), 5)  # columns unchanged
+        self.assertEqual(len(rows[0]), 6)  # columns unchanged
         self.assertEqual(self.run_cli("--list", "--open", "--source", "codex").stdout, "")
         self.run_cli("--open", expect=2)
 
@@ -760,7 +765,7 @@ class StarCli(Env):
         self.run_cli("--star", X_ID)
         rows = self.rows(self.run_cli("--list", "--starred").stdout)
         self.assertEqual([r[2] for r in rows], [X_ID, A_ID])
-        self.assertEqual(len(rows[0]), 5)  # columns unchanged
+        self.assertEqual(len(rows[0]), 6)  # columns unchanged
         rows = self.rows(self.run_cli("--list", "--starred", "--source", "claude").stdout)
         self.assertEqual([r[2] for r in rows], [A_ID])
 
@@ -1723,6 +1728,341 @@ class Tui(Env):
     def test_last_column_fill_does_not_raise(self) -> None:
         # fill() paints the bottom-right cell with addch; FakeScr raises like curses would.
         self.run_keys(["q"], h=10, w=40)
+
+
+# ------------------------------------------------------------ subagents
+
+class SubagentParsing(Env):
+    def agent_path(self, name: str = AGENT_ID) -> str:
+        return self.fx("claude", "-work-alpha", A_ID, "subagents", name + ".jsonl")
+
+    def rollout(self, meta: Dict[str, Any]) -> Any:
+        p = self.fx("codex", "sessions", "rollout-x-" + SPAWN_ID + ".jsonl")
+        write_jsonl(p, [{"type": "session_meta", "payload": meta},
+                        {"type": "response_item", "payload": {
+                            "type": "message", "role": "user", "content": "do the thing"}}])
+        return ai.SOURCES["codex"].parse(p)[0]
+
+    def test_claude_subagent(self) -> None:
+        summary, msgs = ai.SOURCES["claude"].parse(self.agent_path())
+        self.assertEqual((summary["id"], summary["parent"], summary["agent"], summary["title"]),
+                         (AGENT_ID, A_ID, "general-purpose", "Audit the log parser"))
+        self.assertEqual([role(m) for m in msgs], ["user", "assistant"])  # sidechain kept
+        self.assertEqual(summary["cwd"], "/work/alpha")
+
+    def test_claude_bad_meta(self) -> None:
+        meta = self.agent_path()[:-len(".jsonl")] + ".meta.json"
+        for content in (None, "{oops", "[1]", '{"agentType": 5, "description": ["x"]}',
+                        '{"description": "  "}'):
+            if content is None:
+                os.remove(meta)
+            else:
+                with open(meta, "w") as f:
+                    f.write(content)
+            summary = ai.SOURCES["claude"].parse(self.agent_path())[0]
+            self.assertEqual((summary["agent"], summary["title"], summary["parent"]),
+                             ("", "Look for the narwhal in the logs", A_ID), content)
+
+    def test_claude_discover(self) -> None:
+        subagents = os.path.dirname(self.agent_path())
+        write_jsonl(os.path.join(subagents, "model-calls", "agent-nested.jsonl"), [{}])
+        write_jsonl(os.path.join(subagents, "other.jsonl"), [{}])
+        found = ai.SOURCES["claude"].discover()
+        self.assertEqual([p for p in found if "subagents" in p], [self.agent_path()])
+
+    def test_normal_session_has_no_parent_and_skips_sidechain(self) -> None:
+        summary, msgs = ai.SOURCES["claude"].parse(
+            self.fx("claude", "-work-alpha", A_ID + ".jsonl"))
+        self.assertEqual((summary["parent"], summary["agent"]), ("", ""))
+        self.assertNotIn("subagent chatter", " ".join(mtext(m) for m in msgs))
+
+    def test_codex_subagent(self) -> None:
+        summary = self.sessions()[SPAWN_ID]
+        self.assertEqual((summary.parent, summary.agent, summary.title),
+                         (X_ID, "Jason", "check_pangolin"))
+
+    def test_codex_parent_fields(self) -> None:
+        spawn = {"subagent": {"thread_spawn": {"parent_thread_id": "p", "agent_role": "explorer"}}}
+        s = self.rollout({"id": SPAWN_ID, "session_id": "p", "source": spawn})
+        self.assertEqual((s["id"], s["parent"], s["agent"], s["title"]),
+                         (SPAWN_ID, "p", "explorer", "do the thing"))
+        for meta in ({"source": "cli"}, {"source": {"subagent": "review"}},
+                     {"source": {"subagent": {"thread_spawn": []}}}, {"parent_thread_id": 7},
+                     {"session_id": "p", "agent_nickname": "n", "agent_path": "/a/b"}):
+            s = self.rollout(meta)
+            self.assertEqual((s["parent"], s["agent"], s["title"]), ("", "", "do the thing"), meta)
+
+    def test_codex_index_name_wins(self) -> None:
+        write_jsonl(self.fx("codex", "session_index.jsonl"),
+                    [{"id": SPAWN_ID, "thread_name": "Named"}])
+        self.assertEqual(self.sessions()[SPAWN_ID].title, "Named")
+
+
+class SubagentBase(Env):
+    def add_agent(self, parent: str, name: str, minute: int = 3, text: str = "hello",
+                  under: Optional[str] = None) -> str:
+        """Write a Claude subagent transcript of session `parent` (in project `under`, default
+        -work-alpha) and return its id."""
+        write_jsonl(self.fx("claude", under or "-work-alpha", parent, "subagents",
+                            "agent-%s.jsonl" % name),
+                    [{"type": "user", "isSidechain": True, "cwd": "/work/alpha",
+                      "timestamp": "2025-03-01T10:%02d:00Z" % minute,
+                      "message": {"content": text}}])
+        return "agent-" + name
+
+    def codex_spawn(self, sid: str, parent: str) -> None:
+        write_jsonl(self.fx("codex", "sessions", "rollout-x-" + sid + ".jsonl"), [
+            {"type": "session_meta", "payload": {"id": sid, "parent_thread_id": parent}},
+            {"timestamp": "2025-03-01T00:00:00Z", "type": "response_item", "payload": {
+                "type": "message", "role": "assistant", "content": "ok"}}])
+
+
+class SubagentLinking(SubagentBase):
+    def test_linked(self) -> None:
+        ss = self.sessions()
+        self.assertEqual([a.id for a in ss[A_ID].agents], [AGENT_ID])
+        self.assertIs(ss[AGENT_ID].parent_session, ss[A_ID])
+        self.assertIs(ss[SPAWN_ID].parent_session, ss[X_ID])
+        self.assertIsNone(ss[A_ID].parent_session)
+        self.assertEqual(ss[B_ID].agents, [])
+
+    def test_agents_oldest_first(self) -> None:
+        later = self.add_agent(A_ID, "later", 4)
+        early = self.add_agent(A_ID, "early", 0)
+        self.assertEqual([a.id for a in self.sessions()[A_ID].agents], [early, AGENT_ID, later])
+
+    def test_nested_orphan_and_cycle(self) -> None:
+        one, two, three, four, five = [c * 36 for c in "56789"]
+        self.codex_spawn(one, SPAWN_ID)   # nested below X's subagent
+        self.codex_spawn(two, "gone")     # orphan
+        self.codex_spawn(three, two)      # child of an orphan
+        self.codex_spawn(four, four)      # its own parent
+        self.codex_spawn(five, "a" * 36)
+        self.codex_spawn("a" * 36, five)  # loop
+        ss = self.sessions()
+        self.assertEqual(sorted(a.id for a in ss[X_ID].agents), sorted([SPAWN_ID, one]))
+        self.assertIs(ss[one].parent_session, ss[X_ID])
+        self.assertIsNone(ss[two].parent_session)
+        self.assertIs(ss[three].parent_session, ss[two])
+        for sid in (four, five, "a" * 36):
+            self.assertIsNone(ss[sid].parent_session)
+            self.assertEqual(ss[sid].agents, [])
+        listed = [s.id for s in ai.SessionFilter().apply(list(ss.values()))]
+        for sid in (two, four, five, "a" * 36):
+            self.assertIn(sid, listed)
+
+    def test_parent_is_matched_within_its_source(self) -> None:
+        self.codex_spawn("5" * 36, A_ID)  # a Claude id is not a Codex parent
+        self.assertIsNone(self.sessions()["5" * 36].parent_session)
+
+    def test_links_are_not_cached(self) -> None:
+        self.sessions()
+        os.remove(self.fx("claude", "-work-alpha", A_ID + ".jsonl"))
+        self.assertIsNone(self.sessions()[AGENT_ID].parent_session)
+
+    def test_filter_family_rules(self) -> None:
+        def ids(flt: Any) -> List[str]:
+            return sorted(s.id for s in flt.select(list(self.sessions().values())))
+
+        self.assertEqual(len(ids(ai.SessionFilter())), 6)
+        self.assertEqual(ids(ai.SessionFilter("narwhal")), [A_ID])
+        self.assertEqual(ids(ai.SessionFilter("pangolin")), [X_ID])
+        # all terms must be in one member: "zebra" is the parent's, "narwhal" the subagent's
+        self.assertEqual(ids(ai.SessionFilter("zebra narwhal")), [])
+        ai.STARS.set(AGENT_ID, True)
+        self.assertEqual(ids(ai.SessionFilter(starred_only=True)), [A_ID])
+        self.assertEqual(ids(ai.SessionFilter("zebra", starred_only=True)), [A_ID])
+        self.write_codex_daemon(os.getpid(), time.time() - 100)
+        self.write_codex_lock(SPAWN_ID + ".lock", time.time())
+        self.assertEqual(ids(ai.SessionFilter(live_only=True)), [X_ID])
+        # source and project look at the parent only
+        moved = self.add_agent(B_ID, "moved", text="elsewhere")
+        ss = self.sessions()
+        ss[moved].cwd = "/somewhere/else"
+        self.assertEqual(ai.SessionFilter(project="/somewhere/else").select(list(ss.values())), [])
+
+
+class SubagentCli(SubagentBase):
+    run_cli = Cli.run_cli
+    rows = Cli.rows
+
+    def test_list(self) -> None:
+        rows = self.rows(self.run_cli("--list").stdout)
+        self.assertEqual([r[2] for r in rows], [D_ID, Y_ID, C_ID, X_ID, B_ID, A_ID])
+        rows = self.rows(self.run_cli("--list", "narwhal").stdout)
+        self.assertEqual([(r[2], r[5]) for r in rows], [(A_ID, "1")])
+
+    def test_list_agents(self) -> None:
+        rows = self.rows(self.run_cli("--list", "--agents").stdout)
+        self.assertEqual([r[2] for r in rows],
+                         [D_ID, Y_ID, C_ID, X_ID, SPAWN_ID, B_ID, A_ID, AGENT_ID])
+        prefix = ai.agent_glyphs()[2]
+        self.assertEqual(rows[4][4:], [prefix + "check_pangolin (Jason)", "0"])
+        self.assertEqual(rows[7][4:], [prefix + "Audit the log parser (general-purpose)", "0"])
+
+    def test_agents_needs_list(self) -> None:
+        self.assertIn("--agents requires --list", self.run_cli("--agents", expect=2).stderr)
+
+    def test_show_subagent(self) -> None:
+        out = self.run_cli("--show", AGENT_ID).stdout
+        for line in ("Messages: 1 parent, 1 claude", "Agent:   general-purpose",
+                     "Parent:  %s  My custom title" % A_ID, "Parent:  10:01"):
+            self.assertIn(line, out)
+        self.assertNotIn("You:", out)
+        self.assertIn("Agents:  1\n", self.run_cli("--show", A_ID).stdout)
+
+    def test_star_subagent(self) -> None:
+        self.run_cli("--star", AGENT_ID)
+        rows = self.rows(self.run_cli("--list", "--starred").stdout)
+        self.assertEqual([r[2] for r in rows], [A_ID])
+
+
+class SubagentTui(SubagentBase):
+    # Top-level order: D, Y, C, X, B, A
+    def make(self, keys: List[Key], h: int = 30, w: int = 120) -> Any:
+        self.scr = FakeScr(keys, h, w)
+        return ai.App(self.scr, list(ai.INDEX.load()), "")
+
+    def run_keys(self, keys: List[Key], **kw: Any) -> Any:
+        app = self.make(keys, **kw)
+        app.run()
+        self.assertEqual(self.scr.keys, [], "unconsumed keys")
+        return app
+
+    def row(self, frame: str, when: str) -> str:
+        return [ln for ln in frame.splitlines() if ln.startswith(when)][0]
+
+    def ids(self, app: Any) -> List[str]:
+        return [s.id for s in app._view]
+
+    def test_count_column(self) -> None:
+        self.run_keys(["q"], w=80)
+        collapsed = ai.agent_glyphs()[0]
+        self.assertIn("CC %s1   alpha" % collapsed, self.row(self.scr.frames[0], "2025-03-01 10:05"))
+        self.assertIn("CC  0   beta", self.row(self.scr.frames[0], "2025-03-04 08:01"))
+        self.assertIn("6/6 sessions", self.scr.frames[0])
+
+    def test_toggle_on_parent_and_subagent(self) -> None:
+        down = ["j"] * 3  # X
+        app = self.run_keys(down + ["a", "q"], w=80)
+        self.assertEqual(self.ids(app), [D_ID, Y_ID, C_ID, X_ID, SPAWN_ID, B_ID, A_ID])
+        self.assertEqual(app._current().id, X_ID)
+        self.assertTrue(self.scr.any_frame(" 1 subagent shown"))
+        frame = self.scr.frames[-1]
+        self.assertIn("CX %s1" % ai.agent_glyphs()[1], self.row(frame, "2025-03-02 09:30"))
+        self.assertIn("CX      codex-proj", self.row(frame, "2025-03-02 09:11"))
+        self.assertIn(ai.agent_glyphs()[2] + "check_pangolin (Jason)", frame)
+        self.assertIn("6/6 sessions", frame)
+        app = self.run_keys(down + ["a", "a", "q"])
+        self.assertEqual(len(app._view), 6)
+        self.assertTrue(self.scr.any_frame(" subagents hidden"))
+        app = self.run_keys(down + ["a", "j", "a", "q"])
+        self.assertEqual(len(app._view), 6)
+        self.assertEqual(app._current().id, X_ID)
+
+    def test_plural_and_none(self) -> None:
+        self.add_agent(D_ID, "one", under="-work-beta")
+        self.add_agent(D_ID, "two", under="-work-beta")
+        self.run_keys(["a", "q"])
+        self.assertTrue(self.scr.any_frame(" 2 subagents shown"))
+        app = self.run_keys(["j", "a", "q"])
+        self.assertTrue(self.scr.any_frame(" no subagents"))
+        self.assertEqual(len(app._view), 6)
+
+    def test_expansion_survives_rescan_sort_and_filter(self) -> None:
+        app = self.run_keys(["G", "a", "R", "s", "/"] + list("narwhal") + ["\n", "q"])
+        self.assertEqual(self.ids(app), [A_ID, AGENT_ID])
+        self.assertTrue(self.scr.any_frame("rescanned: 6 sessions"))
+        self.assertTrue(self.scr.any_frame("1/6 sessions"))
+
+    def test_lost_subagent_row_selects_parent(self) -> None:
+        app = self.make(["G", "a", "j", "R", "q"])
+        real_load = ai.INDEX.load
+
+        def load_without_agent() -> List[Any]:
+            os.remove(self.fx("claude", "-work-alpha", A_ID, "subagents", AGENT_ID + ".jsonl"))
+            return real_load()
+
+        with mock.patch.object(ai.INDEX, "load", side_effect=load_without_agent):
+            app.run()
+        self.assertEqual(app._current().id, A_ID)
+
+    def test_scroll_shows_new_rows(self) -> None:
+        for name in ("p", "q"):
+            self.add_agent(A_ID, name)
+        # 80x10 stacked: the list shows 4 rows; G leaves A on the last one.
+        app = self.run_keys(["G", "a", "q"], h=10, w=80)
+        height = app._list_height()
+        self.assertEqual(height, 4)
+        self.assertEqual(app._current().id, A_ID)
+        self.assertEqual(app._top, app._sel)  # 3 subagents + the parent fill the list
+        self.assertEqual(sum(ai.agent_glyphs()[2] in ln
+                             for ln in self.scr.frames[-1].splitlines()[1:5]), 3)
+        # more subagents than fit: the parent stays on the first row
+        for name in ("r", "s", "t"):
+            self.add_agent(A_ID, name)
+        app = self.run_keys(["G", "a", "q"], h=10, w=80)
+        self.assertEqual(app._top, app._sel)
+        # when they already fit, the list does not scroll
+        app = self.run_keys(["j", "j", "j", "a", "q"], h=30)
+        self.assertEqual(app._top, 0)
+
+    def test_project_toggle_on_subagent(self) -> None:
+        app = self.make(["G", "a", "j", "p", "q"])
+        app._all[[s.id for s in app._all].index(AGENT_ID)].cwd = "/elsewhere"
+        app.run()
+        self.assertEqual(app.filter.project, "/work/alpha")
+
+    def test_star_subagent_row(self) -> None:
+        app = self.run_keys(["G", "a", "j", "*", "q"])
+        self.assertEqual(sorted(ai.STARS.read()), [AGENT_ID])
+        app = self.run_keys(["S", "q"])
+        self.assertEqual(self.ids(app), [A_ID])
+        app = self.run_keys(["S", "a", "j", "*", "q"])  # unstarring the only star drops the family
+        self.assertEqual(app._view, [])
+
+    def test_resume_and_copy_use_parent(self) -> None:
+        with mock.patch("os.path.isdir", return_value=True):
+            app = self.run_keys(["G", "a", "j", "r"])
+            self.assertEqual(app.resume.id, A_ID)
+            app = self.run_keys(["G", "a", "j", "e", "\n"])
+            self.assertEqual(app.resume_override, ["claude", "--resume", A_ID])
+            app = self.run_keys(["G", "a", "j", "\n", "r"])  # from the viewer
+            self.assertEqual(app.resume.id, A_ID)
+        with mock.patch.object(ai, "copy_clipboard", return_value="clip") as copy:
+            self.run_keys(["G", "a", "j", "y", "q"])
+        copy.assert_called_once_with("cd /work/alpha && claude --resume " + A_ID)
+
+    def test_resume_subagent_confirms_live_parent(self) -> None:
+        self.write_live("%d.json" % os.getpid(), {"pid": os.getpid(), "sessionId": A_ID})
+        with mock.patch("os.path.isdir", return_value=True):
+            app = self.run_keys(["G", "a", "j", "r", "n", "\n", "q"])
+        self.assertIsNone(app.resume)
+        self.assertTrue(self.scr.any_frame("resume anyway?"))
+
+    def test_orphan_cannot_resume(self) -> None:
+        os.remove(self.fx("claude", "-work-alpha", A_ID + ".jsonl"))
+        with mock.patch.object(ai, "copy_clipboard") as copy:
+            app = self.run_keys(["G", "r", "e", "y", "\n", "r", "q", "q"])
+        self.assertEqual(app._current().id, AGENT_ID)
+        self.assertIsNone(app.resume)
+        copy.assert_not_called()
+        self.assertTrue(self.scr.any_frame(" parent session not found: cannot resume a subagent"))
+
+    def test_narrow_list_rows_stay_inside(self) -> None:
+        app = self.make([])
+        app._expanded.update(s.path for s in app._all)
+        app._refilter()
+        for width in range(20, 45):
+            self.scr.erase()
+            app._draw_list((0, 0, 10, width), None)
+            for line in self.scr.screen().splitlines():
+                self.assertLessEqual(str_width(line), width - 1, (width, line))
+
+    def test_help_and_footer(self) -> None:
+        self.run_keys(["?", "x", "q"], h=60)
+        self.assertTrue(self.scr.any_frame("show / hide the session's subagents"))
+        self.assertTrue(self.scr.any_frame("a agents"))
 
 
 if __name__ == "__main__":
