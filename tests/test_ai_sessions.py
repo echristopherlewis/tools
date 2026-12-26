@@ -1979,9 +1979,9 @@ class SubagentTui(SubagentBase):
         app = self.make(["G", "a", "j", "R", "q"])
         real_load = ai.INDEX.load
 
-        def load_without_agent() -> List[Any]:
+        def load_without_agent(include_archived: bool = False) -> List[Any]:
             os.remove(self.fx("claude", "-work-alpha", A_ID, "subagents", AGENT_ID + ".jsonl"))
-            return real_load()
+            return real_load(include_archived=include_archived)
 
         with mock.patch.object(ai.INDEX, "load", side_effect=load_without_agent):
             app.run()
@@ -2063,6 +2063,200 @@ class SubagentTui(SubagentBase):
         self.run_keys(["?", "x", "q"], h=60)
         self.assertTrue(self.scr.any_frame("show / hide the session's subagents"))
         self.assertTrue(self.scr.any_frame("a agents"))
+
+
+class Archives(Env):
+    run_cli = Cli.run_cli
+    rows = Cli.rows
+
+    def archive_claude(self) -> str:
+        """Copy the archive marker next to A's subagent directory and return its path."""
+        path = self.fx("claude", "-work-alpha", A_ID, "archived.json")
+        shutil.copyfile(os.path.join(FIXTURES, "archives", "claude-archived.json"), path)
+        return path
+
+    def archive_codex(self, sid: str) -> str:
+        """Move a Codex fixture rollout to a nested archive directory and return its path."""
+        active = self.fx("codex", "sessions", "2025", "03", "02")
+        filename = next(name for name in os.listdir(active) if name.endswith(sid + ".jsonl"))
+        dest = self.fx("codex", "archived_sessions", "nested", filename)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.move(os.path.join(active, filename), dest)
+        return dest
+
+    def test_list_show_and_star(self) -> None:
+        self.archive_claude()
+        self.archive_codex(X_ID)
+        hidden = {A_ID, AGENT_ID, X_ID, SPAWN_ID}
+        rows = self.rows(self.run_cli("--list", "--agents").stdout)
+        self.assertFalse(hidden.intersection(r[2] for r in rows))
+        rows = self.rows(self.run_cli("--list", "--agents", "--include-archived").stdout)
+        self.assertEqual({r[2] for r in rows if "[archived]" in r[4]}, hidden)
+        self.assertTrue(all(len(r) == 6 for r in rows))
+        self.assertEqual({r[2]: r[5] for r in rows if r[2] in (A_ID, X_ID)}, {A_ID: "1", X_ID: "1"})
+        self.assertEqual(self.run_cli("--list", "narwhal").stdout, "")
+        rows = self.rows(self.run_cli("--list", "narwhal", "--source", "claude",
+                                      "--include-archived").stdout)
+        self.assertEqual([r[2] for r in rows], [A_ID])
+        self.run_cli("--show", X_ID, expect=1)
+        self.assertIn("quokka", self.run_cli("--show", X_ID, "--include-archived").stdout.lower())
+        self.run_cli("--star", AGENT_ID, "--include-archived")
+        self.assertEqual(self.run_cli("--list", "--starred").stdout, "")
+        rows = self.rows(self.run_cli("--list", "--starred", "--include-archived").stdout)
+        self.assertEqual([r[2] for r in rows], [A_ID])
+
+    def test_codex_archived_child_absent_from_active_parent(self) -> None:
+        self.archive_codex(SPAWN_ID)
+        self.assertEqual(self.sessions()[X_ID].agents, [])
+        self.assertEqual(self.run_cli("--list", "pangolin").stdout, "")
+        rows = self.rows(self.run_cli("--list", "pangolin", "--agents", "--include-archived").stdout)
+        self.assertEqual([r[2] for r in rows], [X_ID, SPAWN_ID])
+        self.assertNotIn("[archived]", rows[0][4])
+        self.assertIn("[archived]", rows[1][4])
+
+    def test_codex_active_copy_takes_precedence(self) -> None:
+        archived = self.archive_codex(X_ID)
+        active = self.fx("codex", "sessions", "2025", "03", "02", os.path.basename(archived))
+        shutil.copy2(archived, active)
+        self.assertIn(X_ID, self.sessions())
+        matches = [s for s in ai.INDEX.load(include_archived=True) if s.id == X_ID]
+        self.assertEqual([(s.path, s.archived) for s in matches], [(active, False)])
+
+    def test_claude_marker_fresh_and_new_prompt_reopens(self) -> None:
+        self.sessions()
+        marker = self.archive_claude()
+        with mock.patch.object(ai, "parse_any", wraps=ai.parse_any) as parse:
+            self.assertNotIn(A_ID, self.sessions())  # later assistant, tool result and subagent text
+            self.assertEqual(parse.call_count, 0)
+        write_jsonl(marker, [{"archived": False, "at": "2025-03-01T10:00:06Z"}])
+        self.assertIn(A_ID, self.sessions())
+        self.archive_claude()
+        with open(self.fx("claude", "-work-alpha", A_ID + ".jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "user", "timestamp": "2025-03-01T10:10:00Z",
+                                "message": {"content": "New prompt"}}) + "\n")
+        self.assertIn(A_ID, self.sessions())
+        self.assertIn(AGENT_ID, self.sessions())
+        write_jsonl(marker, ["invalid json"])
+        self.assertIn(A_ID, self.sessions())
+
+    def test_archive_cache_retained_until_included_scan(self) -> None:
+        path = self.archive_codex(X_ID)
+        with mock.patch.object(ai, "parse_any", wraps=ai.parse_any) as parse:
+            ai.INDEX.load()
+            self.assertNotIn(path, [call[0][1] for call in parse.call_args_list])
+        ai.INDEX.load(include_archived=True)
+        os.remove(path)
+        cp = self.fx("cache", "ai-sessions", "index.json")
+        # Force an active cache write while the vanished archive path is unscanned.
+        os.remove(self.fx("claude", "-work-alpha", B_ID + ".jsonl"))
+        ai.INDEX.load()
+        with open(cp, encoding="utf-8") as f:
+            self.assertIn(path, json.load(f)["files"])
+        ai.INDEX.load(include_archived=True)
+        with open(cp, encoding="utf-8") as f:
+            self.assertNotIn(path, json.load(f)["files"])
+
+    def test_browser_toggle_and_rescan(self) -> None:
+        self.archive_claude()
+        scr = FakeScr(["A", "R", "A", "q"], 30, 180)
+        app = ai.App(scr, ai.INDEX.load(), "narwhal", "claude")
+        app.run()
+        self.assertTrue(scr.any_frame("1/6 sessions  filter: including archived source=Claude Code /narwhal"))
+        self.assertTrue(scr.any_frame("[archived] My custom title"))
+        self.assertTrue(scr.any_frame("rescanned: 6 sessions"))
+        self.assertTrue(scr.any_frame("A archived"))
+        self.assertEqual(app._view, [])
+        self.assertIn("0/5 sessions", scr.frames[-1])
+
+    def test_browser_archives_and_unarchives_claude(self) -> None:
+        marker = self.fx("claude", "-work-alpha", A_ID, "archived.json")
+        transcript = self.fx("claude", "-work-alpha", A_ID + ".jsonl")
+        with open(transcript, "rb") as f:
+            original = f.read()
+        scr = FakeScr(["x", "q"], 30, 180)
+        app = ai.App(scr, ai.INDEX.load(), "narwhal", "claude")
+        app.run()
+        self.assertEqual(app._view, [])
+        self.assertTrue(scr.any_frame("archived: My custom title"))
+        with open(marker, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertIs(data["archived"], True)
+        self.assertEqual(data["by"], "sdk")
+        self.assertRegex(data["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+
+        scr = FakeScr(["A", "a", "j", "x", "k", "x", "q"], 30, 180)
+        app = ai.App(scr, ai.INDEX.load(), "narwhal", "claude")
+        app.run()
+        self.assertTrue(scr.any_frame("select the parent session to archive or unarchive"))
+        self.assertTrue(scr.any_frame("unarchived: My custom title"))
+        self.assertEqual([row.id for row in app._view], [A_ID, AGENT_ID])
+        self.assertEqual(app._current().id, A_ID)
+        with open(marker, encoding="utf-8") as f:
+            self.assertIs(json.load(f)["archived"], False)
+        with open(transcript, "rb") as f:
+            self.assertEqual(f.read(), original)
+
+    def test_browser_confirms_open_session_archive(self) -> None:
+        scr = FakeScr(["x", "\n", "x", "y", "\n", "q"], 30, 180)
+        with mock.patch.object(ai.SOURCES["claude"], "live_sessions", return_value={A_ID: "busy"}):
+            app = ai.App(scr, ai.INDEX.load(), "narwhal", "claude")
+            app.run()
+        self.assertTrue(scr.any_frame("Archiving may interrupt it. Continue? (y/N)"))
+        self.assertTrue(scr.any_frame("archive cancelled"))
+        self.assertTrue(scr.any_frame("archived: My custom title"))
+        self.assertEqual(scr.keys, [])
+
+    def test_claude_archive_refuses_symlinked_session_directory(self) -> None:
+        transcript = self.fx("claude", "-work-alpha", A_ID + ".jsonl")
+        directory = os.path.splitext(transcript)[0]
+        renamed = directory + "-target"
+        os.rename(directory, renamed)
+        os.symlink(renamed, directory)
+        session = next(row for row in ai.INDEX.load() if row.id == A_ID)
+        with self.assertRaises(OSError):
+            ai.SOURCES["claude"].set_archived(session, True)
+        self.assertFalse(os.path.exists(os.path.join(renamed, "archived.json")))
+
+    def test_browser_codex_archive_roundtrip_keeps_selection(self) -> None:
+        active_dir = self.fx("codex", "sessions", "2025", "03", "02")
+        original = next(row.path for row in ai.INDEX.load() if row.id == X_ID)
+        archived_path = self.fx("codex", "archived_sessions", "nested", os.path.basename(original))
+        scr = FakeScr(["a", "x", "x", "q"], 30, 180)
+        app = ai.App(scr, ai.INDEX.load(include_archived=True), "quokka", "codex",
+                     include_archived=True)
+
+        def run(argv: List[str], **kwargs: Any) -> Any:
+            """Emulate the native Codex command's move between isolated fixture directories."""
+            self.assertEqual(kwargs["env"]["CODEX_HOME"], self.fx("codex"))
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(argv[::2], ["codex", X_ID])
+            if argv[1] == "archive":
+                self.assertEqual(self.archive_codex(X_ID), archived_path)
+            else:
+                self.assertEqual(argv[1], "unarchive")
+                shutil.move(archived_path, active_dir)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        with mock.patch.object(ai.subprocess, "run", side_effect=run) as called:
+            app.run()
+        self.assertEqual(called.call_count, 2)
+        self.assertTrue(scr.any_frame("[archived]"))
+        self.assertTrue(scr.any_frame("unarchived:"))
+        self.assertTrue(scr.any_frame("x archive"))
+        self.assertEqual(app._current().path, original)
+        self.assertEqual([row.id for row in app._view], [X_ID, SPAWN_ID])
+        self.assertEqual(app.filter.query, "quokka")
+
+    def test_browser_codex_archive_failure_reports_error(self) -> None:
+        scr = FakeScr(["x", "q"], 30, 180)
+        app = ai.App(scr, ai.INDEX.load(), "quokka", "codex")
+        error = b"warning: example warning\nerror: unrecognized subcommand 'archive'\n"
+        with mock.patch.object(ai.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 2, b"", error)):
+            app.run()
+        self.assertTrue(scr.any_frame("could not archive: error: unrecognized subcommand 'archive'"))
+        self.assertEqual(app._current().id, X_ID)
+        self.assertFalse(app._current().archived)
 
 
 if __name__ == "__main__":

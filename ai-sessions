@@ -6,6 +6,8 @@ Subagents (of Claude Code and Codex) are hidden under the session that started t
 session shows how many it has, and the a key (or --list --agents) shows them.
 Claude Code sessions running in some terminal, and Codex sessions loaded by its background
 service, are marked "open" (list, preview, viewer; --list --open and the o key show only those).
+Archived sessions are hidden by default. Use --include-archived or the A key in the browser.
+Press x in the browser to archive or unarchive the selected session.
 --star / --unstar mark sessions as favorites and --star-status reports it; without an
 ID they act on the session they are run from inside (see CODEX_THREAD_ID / CLAUDE_CODE_SESSION_ID below).
 Standard library only; works on Python 3.6+.
@@ -16,7 +18,8 @@ Environment:
                           (default ~/.claude/sessions)
   AI_SESSIONS_CODEX_DIR   Codex home dir          (default ~/.codex); open sessions are read
                           from <dir>/thread-writer-locks, trusted only while the daemon in
-                          <dir>/app-server-daemon/daemon.pid is alive
+                          <dir>/app-server-daemon/daemon.pid is alive; archive commands
+                          run with CODEX_HOME set to this directory
   AI_SESSIONS_CLAUDE_CMD  command used to resume Claude sessions (default "claude")
   AI_SESSIONS_CODEX_CMD   command used to resume Codex sessions  (default "codex")
                           A word containing {id} gets the session id substituted;
@@ -48,6 +51,7 @@ Environment:
 #
 #   ~/.claude/projects/*/*.jsonl      ~/.codex/sessions/YYYY/MM/DD/*.jsonl
 #   (+ */*/subagents/agent-*.jsonl)   (subagents are rollouts there too)
+#   (*/<id>/archived.json sidecars)  (~/.codex/archived_sessions/ for archives)
 #                |                                   |
 #         +--------------+                    +-------------+
 #         | ClaudeSource |                    | CodexSource |
@@ -156,6 +160,7 @@ Msg = Dict[str, Any]
 #       n_user, n_asst (message counts), blob (lowercased search text, capped),
 #       parent (the parent session's id for a subagent, "" for a normal session),
 #       agent (a subagent's kind or name: Claude agentType, Codex nickname or role; else "").
+#       last_prompt_ts (Claude only, epoch seconds of the last typed prompt or None).
 # INDEX_VERSION must be bumped whenever these keys or their meaning change, so
 # stale caches are discarded instead of being misread.
 Summary = Dict[str, Any]
@@ -182,7 +187,7 @@ Box = Tuple[int, int, int, int]
 # before curses initializes, and we respect a user-provided value.
 os.environ.setdefault("ESCDELAY", "25")
 
-INDEX_VERSION = 3          # bump when Summary keys/meaning change (see Summary above)
+INDEX_VERSION = 4          # bump when Summary keys/meaning change (see Summary above)
 BLOB_CAP = 200000          # max chars of lowercased search text kept per session
 RESULT_CAP = 4000          # max chars kept per tool result
 TITLE_MAX = 100            # titles derived from a first prompt are cut to this length
@@ -638,6 +643,41 @@ class Source(object):
         """
         raise NotImplementedError
 
+    def archive_root(self) -> Optional[str]:
+        """Directory for separately stored archived transcripts, or None.
+
+        Example: the base class -> None.
+        """
+        return None
+
+    def archive_inventory(self, active_paths: List[str]) -> Tuple[Dict[str, Optional[float]], List[str]]:
+        """Identify archived sessions without parsing their transcripts.
+
+        Args:
+            active_paths: The transcript paths from discover(), for tools with archive sidecars.
+
+        Returns:
+            A pair of archived session IDs mapped to their archive times (None if unknown),
+            and paths to transcripts stored outside scan_root().
+
+        Example: the base class with [] -> ({}, []).
+        """
+        return {}, []
+
+    def set_archived(self, session: "Session", archived: bool) -> None:
+        """Set the selected session's archive state in the source's own storage.
+
+        Args:
+            session: The top-level session to update.
+            archived: True to archive, False to unarchive.
+
+        Raises:
+            OSError when the archive state cannot be updated.
+
+        Example: set_archived(session, True) makes the next index load see its archive.
+        """
+        raise NotImplementedError
+
     def parse(self, path: str) -> Tuple[Summary, List[Msg]]:
         """Parse one transcript file.
 
@@ -953,6 +993,76 @@ class ClaudeSource(Source):
         """
         return os.path.expanduser(os.environ.get("AI_SESSIONS_CLAUDE_DIR") or "~/.claude/projects")
 
+    def archive_inventory(self, active_paths: List[str]) -> Tuple[Dict[str, Optional[float]], List[str]]:
+        """Read the archived.json sidecar in each Claude Code session directory.
+
+        Args:
+            active_paths: Discovered paths under the projects directory, including subagents.
+
+        Returns:
+            Archived IDs and their archive times, and an empty list of separate transcript paths.
+
+        Example: "/projects/proj/a1.jsonl" with "/projects/proj/a1/archived.json"
+        containing {"archived": true, "at": "2025-03-01T10:00:00Z"} -> ({"a1": 1740823200.0}, []).
+        """
+        session_dirs: Set[str] = set()
+        root = self.scan_root()
+        for path in active_paths:
+            parts = os.path.relpath(path, root).split(os.sep)
+            if len(parts) == 2:
+                session_dirs.add(path[:-6])
+            else:
+                session_dirs.add(os.path.dirname(os.path.dirname(path)))
+        archived: Dict[str, Optional[float]] = {}
+        for directory in session_dirs:
+            try:
+                with open(os.path.join(directory, "archived.json"), encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("archived") is True:
+                at = data.get("at")
+                archived[os.path.basename(directory)] = parse_ts(at) if isinstance(at, str) else None
+        return archived, []
+
+    def set_archived(self, session: "Session", archived: bool) -> None:
+        """Write the Claude Code archive marker beside the transcript.
+
+        Args:
+            session: The top-level Claude Code session whose transcript must still exist.
+            archived: True to archive, False to unarchive.
+
+        Example: set_archived(proj/a1.jsonl session, True) writes
+        proj/a1/archived.json with archived=true, a UTC timestamp and by="sdk".
+        """
+        if not os.path.isfile(session.path):
+            raise FileNotFoundError("Claude Code transcript no longer exists")
+        directory = os.path.splitext(session.path)[0]
+        os.makedirs(directory, exist_ok=True)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        marker = {
+            "archived": archived,
+            "at": now.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "by": "sdk",
+        }
+        # Open the session directory without following links. Stage beside it so the
+        # replacement is atomic without resolving its path again.
+        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                             dir=os.path.dirname(directory) or ".",
+                                             prefix=".archived-", delete=False) as f:
+                temporary = f.name
+                try:
+                    json.dump(marker, f)
+                    f.close()
+                    os.replace(temporary, "archived.json", dst_dir_fd=directory_fd)
+                finally:
+                    if os.path.exists(temporary):
+                        os.unlink(temporary)
+        finally:
+            os.close(directory_fd)
+
     def live_sessions(self) -> Dict[str, str]:
         """Sessions running now, from the markers Claude Code keeps in <claude dir>/sessions/<pid>.json
         (the "sessions" directory next to the projects directory). The format is undocumented,
@@ -1171,6 +1281,32 @@ class ClaudeSource(Source):
                             "text": self._summarize_tool(block.get("name"), block.get("input")), "ts": ts})
         return out
 
+    @staticmethod
+    def _typed_prompt(record: Dict[str, Any], blocks: List[Any], msgs: List[Msg]) -> bool:
+        """Whether a user message or queued command can reopen an archived Claude session.
+
+        Args:
+            record: User record, or the queued_command attachment from an attachment record.
+            blocks: Normalized Claude content blocks.
+            msgs: Parsed messages for the supplied content.
+
+        Returns:
+            True for a typed prompt, slash command, or user-supplied image or document.
+
+        Example: a user message with only a tool_result block -> False.
+        """
+        origin = record.get("origin")
+        if isinstance(origin, dict) and origin.get("kind") != "human":
+            return False
+        if any(record.get(key) for key in ("isMeta", "isCompactSummary", "isVirtual", "textNotTyped",
+                                           "isVisibleInTranscriptOnly", "handedOff", "toolUseResult",
+                                           "wakeupSource", "scheduledTaskId")):
+            return False
+        block_types = {block.get("type") for block in blocks if isinstance(block, dict)
+                       and isinstance(block.get("type"), str)}
+        return "tool_result" not in block_types and (
+            bool(block_types & {"image", "document"}) or any(m["role"] in ("user", "cmd") for m in msgs))
+
     def parse(self, path: str) -> Tuple[Summary, List[Msg]]:
         """Parse a Claude Code transcript (~/.claude/projects/<project-dir>/<uuid>.jsonl).
 
@@ -1241,6 +1377,7 @@ class ClaudeSource(Source):
         summary_title: Optional[str] = None
         first_ts: Optional[float] = None
         last_ts: Optional[float] = None
+        last_prompt_ts: Optional[float] = None
         msgs: List[Msg] = []
         for record in self._iter_json(path):
             rtype = record.get("type")
@@ -1252,6 +1389,14 @@ class ClaudeSource(Source):
                 continue
             if rtype == "summary" and record.get("summary"):
                 summary_title = record["summary"]
+                continue
+            if rtype == "attachment" and not record.get("isSidechain") and not is_subagent:
+                attachment = record.get("attachment")
+                if isinstance(attachment, dict) and attachment.get("type") == "queued_command":
+                    ts = parse_ts(record.get("timestamp"))
+                    blocks = self._content_blocks(attachment.get("prompt")) or []
+                    if ts is not None and self._typed_prompt(attachment, blocks, self._user_msgs(blocks, ts)):
+                        last_prompt_ts = max(last_prompt_ts, ts) if last_prompt_ts is not None else ts
                 continue
             if rtype not in ("user", "assistant"):
                 continue
@@ -1274,7 +1419,10 @@ class ClaudeSource(Source):
             if blocks is None:
                 continue
             if rtype == "user":
-                msgs.extend(self._user_msgs(blocks, ts))
+                user_msgs = self._user_msgs(blocks, ts)
+                msgs.extend(user_msgs)
+                if not is_subagent and ts is not None and self._typed_prompt(record, blocks, user_msgs):
+                    last_prompt_ts = max(last_prompt_ts, ts) if last_prompt_ts is not None else ts
             else:
                 msgs.extend(self._assistant_msgs(blocks, ts))
         first_prompt = next((m["text"] for m in msgs if m["role"] == "user"), None)
@@ -1282,6 +1430,7 @@ class ClaudeSource(Source):
             one_line(first_prompt)[:TITLE_MAX] if first_prompt else None)
         summary = self._make_summary(sid, path, cwd, branch, title, first_ts, last_ts, msgs,
                                      parent, agent)
+        summary["last_prompt_ts"] = last_prompt_ts
         return summary, msgs
 
 
@@ -1315,7 +1464,7 @@ class CodexSource(Source):
         return os.path.expanduser(os.environ.get("AI_SESSIONS_CODEX_DIR") or "~/.codex")
 
     def scan_root(self) -> str:
-        """Transcripts live under <root>/sessions (the rest of the Codex home is not scanned).
+        """Active transcripts live under <root>/sessions.
 
         Returns:
             <root>/sessions.
@@ -1323,6 +1472,60 @@ class CodexSource(Source):
         Example: no env var -> "/home/me/.codex/sessions"
         """
         return os.path.join(self._root(), "sessions")
+
+    def archive_root(self) -> str:
+        """Directory containing archived rollouts.
+
+        Example: no env var -> "/home/me/.codex/archived_sessions".
+        """
+        return os.path.join(self._root(), "archived_sessions")
+
+    def archive_inventory(self, active_paths: List[str]) -> Tuple[Dict[str, Optional[float]], List[str]]:
+        """Find archived rollouts and identify their session IDs from the filenames.
+
+        Args:
+            active_paths: The active rollouts. If both directories have a rollout for the
+                same ID, the active copy takes precedence.
+
+        Returns:
+            A pair of archived IDs mapped to None, and rollout paths including subdirectories.
+
+        Example: an empty archived_sessions directory -> ({}, []).
+        """
+        active_ids = {self._rollout_id(path) for path in active_paths}
+        archived = [(self._rollout_id(path), path) for path in self._discover_rollouts(self.archive_root())]
+        paths = [path for sid, path in archived if sid not in active_ids]
+        return dict.fromkeys(sid for sid, _ in archived if sid not in active_ids), paths
+
+    def set_archived(self, session: "Session", archived: bool) -> None:
+        """Ask the installed Codex CLI to update the thread's archive state.
+
+        Args:
+            session: The top-level Codex session whose thread ID is passed to Codex.
+            archived: True to archive, False to unarchive.
+
+        Example: set_archived(session, False) runs codex unarchive THREAD_ID.
+        """
+        if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
+                        session.id) is None:
+            raise OSError("invalid Codex thread ID")
+        command = "archive" if archived else "unarchive"
+        env = dict(os.environ, CODEX_HOME=os.path.abspath(self._root()))
+        try:
+            result = subprocess.run([self.default_cmd, command, session.id], env=env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, timeout=15)
+        except FileNotFoundError:
+            raise OSError("codex command not found on PATH") from None
+        except subprocess.TimeoutExpired:
+            raise OSError("codex %s timed out" % command) from None
+        if result.returncode:
+            output = result.stderr or result.stdout
+            lines = output.decode("utf-8", errors="replace").strip().splitlines()
+            detail = next((line.strip() for line in reversed(lines)
+                           if line.lstrip().lower().startswith("error:")),
+                          lines[-1].strip() if lines else "")
+            raise OSError(detail or "codex %s exited with status %d" % (command, result.returncode))
 
     def live_sessions(self) -> Dict[str, str]:
         """Sessions loaded by the Codex background service (app-server daemon) right now.
@@ -1399,12 +1602,41 @@ class CodexSource(Source):
         Example: ~/.codex/sessions/2025/03/01/rollout-2025-03-01T10-00-00-<uuid>.jsonl on disk ->
         ["/home/me/.codex/sessions/2025/03/01/rollout-2025-03-01T10-00-00-<uuid>.jsonl"]
         """
+        return self._discover_rollouts(self.scan_root())
+
+    @staticmethod
+    def _discover_rollouts(root: str) -> List[str]:
+        """Find rollout-*.jsonl files recursively below root.
+
+        Args:
+            root: Directory containing rollouts.
+
+        Returns:
+            The paths found.
+
+        Example: a missing root -> [].
+        """
         found: List[str] = []
-        for dirpath, _dirnames, filenames in os.walk(self.scan_root()):
+        for dirpath, _dirnames, filenames in os.walk(root):
             for name in filenames:
                 if name.startswith("rollout-") and name.endswith(".jsonl"):
                     found.append(os.path.join(dirpath, name))
         return found
+
+    @staticmethod
+    def _rollout_id(path: str) -> str:
+        """Read the session ID from the end of a rollout filename.
+
+        Args:
+            path: Path to a rollout-*.jsonl file.
+
+        Returns:
+            The final 36 characters of its stem, or the entire stem if shorter.
+
+        Example: "/archive/rollout-2025-03-01T10-00-00-11111111-1111-4111-8111-111111111111.jsonl"
+        -> "11111111-1111-4111-8111-111111111111".
+        """
+        return os.path.basename(path)[:-6][-36:]
 
     def title_overrides(self) -> Dict[str, str]:
         """Map Codex session id -> thread name from session_index.jsonl (may be absent).
@@ -1545,8 +1777,7 @@ class CodexSource(Source):
                                           [{"role": "user", "text": "fix the bug", "ts": 1.7e9},
                                            {"role": "tool", "name": "shell", "text": "shell: ls -l", "ts": 1.7e9}])
         """
-        stem = os.path.basename(path)[:-6]
-        sid = stem[-36:] if len(stem) >= 36 else stem
+        sid = self._rollout_id(path)
         cwd: Optional[str] = None
         branch: Optional[str] = None
         first_ts: Optional[float] = None
@@ -1630,21 +1861,6 @@ def parse_any(source: str, path: str) -> Tuple[Summary, List[Msg]]:
     return SOURCES[source].parse(path)
 
 
-def discover() -> List[Tuple[str, str]]:
-    """List every transcript file as (source, path) without opening any of them.
-
-    Returns:
-        A list of (source, path) pairs, one per transcript file found; all Claude Code files
-        first, then all Codex files.
-
-    Example: with ~/.claude/projects/-work-proj/abc.jsonl and
-    ~/.codex/sessions/2025/03/01/rollout-...-<uuid>.jsonl on disk ->
-    [("claude", "~/.claude/projects/-work-proj/abc.jsonl"),
-    ("codex", "~/.codex/sessions/2025/03/01/rollout-...-<uuid>.jsonl")] (paths expanded)
-    """
-    return [(s.key, path) for s in SOURCE_LIST for path in s.discover()]
-
-
 # ---------------------------------------------------------------- index
 
 class Session(object):
@@ -1665,6 +1881,7 @@ class Session(object):
     search_text: str
     starred: bool
     live: str
+    archived: bool
     parent: str                             # parent session id if this is a subagent, else ""
     agent: str                              # a subagent's kind or name, else ""
     agents: List["Session"]                 # this session's subagents, oldest first
@@ -1681,11 +1898,13 @@ class Session(object):
         .search_text == "(untitled)\\nproj\\n/work/proj\\nfix"; with cwd "" -> .project == "-";
         .starred is False unless d has "starred" (SessionIndex.load sets it from stars.json);
         .live is "" (not open in a terminal) unless d has "live" ("busy", "idle" or "open");
+        .archived is False unless d marks it archived;
         .parent and .agent are "" unless d has them, .agents is [] and .parent_session None
         (SessionIndex.load links subagents)
         """
         self.starred = False
         self.live = ""
+        self.archived = False
         self.parent = ""
         self.agent = ""
         self.agents = []
@@ -1731,15 +1950,16 @@ def display_title(s: Session) -> str:
         s: The session.
 
     Returns:
-        s.title, or for a session with a parent_session the prefixed form.
+        s.title with an archive label if needed, and a prefix and agent name for a subagent.
 
     Examples (UTF-8): a normal session "Fix bug" -> "Fix bug"; its subagent "Audit tests" of
     agent "general-purpose" -> "↳ Audit tests (general-purpose)"; with agent "" -> "↳ Audit tests"
     """
-    if s.parent_session is None:
-        return s.title
-    suffix = " (%s)" % s.agent if s.agent else ""
-    return agent_glyphs()[2] + s.title + suffix
+    title = ("[archived] " if s.archived else "") + s.title
+    if s.parent_session is not None:
+        suffix = " (%s)" % s.agent if s.agent else ""
+        title = agent_glyphs()[2] + title + suffix
+    return title
 
 
 class Theme(object):
@@ -2254,8 +2474,8 @@ class SessionIndex(object):
         except (OSError, TypeError, ValueError):
             pass
 
-    def load(self, progress: bool = False) -> List[Session]:
-        """Return all sessions that have at least one user/assistant message.
+    def load(self, progress: bool = False, include_archived: bool = False) -> List[Session]:
+        """Return visible sessions that have at least one user/assistant message.
 
         Parsing every transcript on each start would be slow, so summaries are cached in
         $XDG_CACHE_HOME/ai-sessions/index.json, keyed by file path. An entry is reused only
@@ -2276,6 +2496,7 @@ class SessionIndex(object):
 
         Args:
             progress: If True, print an "indexing N file(s)" notice to stderr when files need parsing.
+            include_archived: Also discover separately stored archives and return archived sessions.
 
         Returns:
             A list of Session objects (unsorted), omitting sessions with no user or assistant messages.
@@ -2287,7 +2508,21 @@ class SessionIndex(object):
         """
         cp = self._path()
         cache = self._read_cache(cp)
-        found = discover()
+        found: List[Tuple[str, str]] = []
+        archive_times: Dict[Tuple[str, str], Optional[float]] = {}
+        archived_paths: Set[str] = set()
+        roots = [source.scan_root() for source in SOURCE_LIST]
+        for source in SOURCE_LIST:
+            active_paths = source.discover()
+            found.extend((source.key, path) for path in active_paths)
+            times, paths = source.archive_inventory(active_paths)
+            archive_times.update({(source.key, sid): at for sid, at in times.items()})
+            if include_archived:
+                root = source.archive_root()
+                if root is not None:
+                    roots.append(root)
+                found.extend((source.key, path) for path in paths)
+                archived_paths.update(paths)
         seen = set()
         result: List[Session] = []
         dirty = False
@@ -2314,11 +2549,11 @@ class SessionIndex(object):
                 continue
             entries[path] = {"mtime": st.st_mtime, "size": st.st_size, "summary": summary}
             dirty = True
-        roots = tuple(s.scan_root() for s in SOURCE_LIST)
+        root_prefixes = tuple(os.path.join(root, "") for root in roots)
         merged = dict(cache)
         merged.update(entries)
         for p in list(merged):
-            if p not in seen and p.startswith(roots):
+            if p not in seen and p.startswith(root_prefixes):
                 del merged[p]
                 dirty = True
         if dirty:
@@ -2328,6 +2563,13 @@ class SessionIndex(object):
         live: Dict[str, Dict[str, str]] = {s.key: s.live_sessions() for s in SOURCE_LIST}
         for entry in entries.values():
             summary = dict(entry["summary"])
+            key = (summary["source"], summary["id"])
+            if summary["path"] in archived_paths:
+                archive_times[key] = None
+            at = archive_times.get(key)
+            prompt_ts = summary.get("last_prompt_ts")
+            if at is not None and prompt_ts is not None and prompt_ts > at:
+                del archive_times[key]
             override = titles.get(summary["source"], {}).get(summary["id"])
             if override is not None:
                 summary["title"] = override
@@ -2337,11 +2579,12 @@ class SessionIndex(object):
             status = live.get(summary["source"], {}).get(summary["id"])
             summary["live"] = "" if status is None else (status or "open")
             result.append(Session(summary))
-        self._link_subagents(result)
-        return result
+        self._link_subagents(result, set(archive_times), include_archived)
+        return [s for s in result if include_archived or not s.archived]
 
     @staticmethod
-    def _link_subagents(sessions: List[Session]) -> None:
+    def _link_subagents(sessions: List[Session], archived_ids: Set[Tuple[str, str]],
+                        include_archived: bool) -> None:
         """Attach every subagent to the session it is shown under, setting its parent_session
         and adding it to that session's agents (oldest first).
 
@@ -2352,6 +2595,8 @@ class SessionIndex(object):
         Args:
             sessions: Freshly built sessions (empty agents, no parent_session); changed in place.
                 Parents are matched on (source, id).
+            archived_ids: Source and ID pairs of archived sessions, including unloaded archives.
+            include_archived: If False, do not add archived subagents to their parents' rows.
 
         Returns:
             None.
@@ -2363,9 +2608,14 @@ class SessionIndex(object):
         for s in sessions:
             top = s
             visited = set()  # type: Set[str]
+            s.archived = (s.source, s.id) in archived_ids
             while (top.source, top.parent) in by_id and top.id not in visited:
                 visited.add(top.id)
                 top = by_id[(top.source, top.parent)]
+                s.archived = s.archived or (top.source, top.id) in archived_ids
+            s.archived = s.archived or (top.source, top.parent) in archived_ids
+            if s.archived and not include_archived:
+                continue
             if (top.source, top.parent) in by_id:
                 continue  # stopped on a loop
             if top is not s:
@@ -3397,6 +3647,10 @@ KEY_BINDINGS: Tuple[KeyBinding, ...] = (
                _LIST),
     KeyBinding("list", "a", "show / hide the session's subagents", ("a",),
                "on_toggle_agents", _LIST),
+    KeyBinding("list", "A", "show / hide archived sessions", ("A",),
+               "on_toggle_archived", _LIST),
+    KeyBinding("list", "x", "archive / unarchive the selected session", ("x",),
+               "on_archive", _LIST),
     KeyBinding("list", "p", "toggle: only the selected session's project", ("p",),
                "on_toggle_project", _LIST),
     KeyBinding("list", "* 8", "star / unstar the selected session", ("*", "8"), "on_star",
@@ -3773,7 +4027,8 @@ class Screen(object):
 class App(object):
     def __init__(self, scr: Window, sessions: List[Session], query: str,
                  source: str = "all",
-                 background: Optional[Tuple[int, int, int]] = None) -> None:
+                 background: Optional[Tuple[int, int, int]] = None,
+                 include_archived: bool = False) -> None:
         """Set up UI state (filter, sort, selection, scroll, caches), colors, the filtered view
         and the key map. scr is the curses window; query/source are the initial filter.
 
@@ -3783,12 +4038,14 @@ class App(object):
             query: Initial filter text.
             source: Initial source filter: "all" (default), "claude" or "codex".
             background: Terminal background (r, g, b) for the Theme (row stripe, palette), or None.
+            include_archived: Whether sessions initially contains archives and rescans should include them.
 
         Example: App(scr, sessions, "fix", "claude") -> ._view holds the Claude sessions matching
         "fix", newest first; ._sel == 0; .filter.sort == "last"; ._split is None (layout chosen by width)
         """
         self.screen = Screen(scr)
         self._all = sessions
+        self._include_archived = include_archived
         self.filter = SessionFilter(query, source)
         self._theme = Theme(background)
         self.show_results = False
@@ -3878,8 +4135,11 @@ class App(object):
             source "claude", project "/work/proj", query "fix" -> "source=Claude Code project=proj /fix"
             starred_only with query "fix" -> "starred /fix"
             live_only -> "open"
+            include_archived -> "including archived"
         """
         parts = self.filter.describe()
+        if self._include_archived:
+            parts.insert(0, "including archived")
         return " ".join(parts) if parts else "none"
 
     # -- layout
@@ -3949,7 +4209,8 @@ class App(object):
             self.screen.put(lay["sep"], 0, hz * (w - 1), self.screen.attrs["dim"])
         self._draw_preview(lay["prev"], pat)
         self.screen.fill(h - 1, self.screen.attrs["head"])
-        foot = self.status or (" j/k move  / filter  Tab source  p project  a agents  * star  S starred  o open  s sort  "
+        foot = self.status or (" j/k move  / filter  Tab source  p project  a agents  A archived  "
+                               "x archive  * star  S starred  o open  s sort  "
                                "t results  u mine  Enter view  r resume  e edit+resume  y copy  R rescan  ? help  q quit")
         self.screen.put(h - 1, 0, clip(foot, w - 1), self.screen.attrs["head"])
         scr.refresh()
@@ -4307,13 +4568,63 @@ class App(object):
         if s is not None:
             self.toggle_star(s)
 
+    def on_toggle_archived(self) -> None:
+        """Toggle archive visibility, reload session data and refilter.
+
+        Example: with archives hidden, pressing A loads them and puts "including archived"
+        in the header. Pressing A again hides them.
+        """
+        self._include_archived = not self._include_archived
+        self._all = INDEX.load(include_archived=self._include_archived)
+        self._refilter()
+        self.status = " archived sessions %s" % ("shown" if self._include_archived else "hidden")
+
+    def on_archive(self) -> None:
+        """x: change the selected session's archive state and refresh the filtered list.
+
+        Example: archiving A with archives hidden removes A and selects the nearest row.
+        With archives shown, A stays selected and gains an archive label.
+        """
+        session = self._current()
+        if session is None:
+            return
+        if session.parent:
+            self.status = " select the parent session to archive or unarchive"
+            return
+        source = SOURCES[session.source]
+        archived = not session.archived
+        if archived and (session.live or session.id in source.live_sessions()):
+            answer, ok = self.screen.prompt(
+                "session is open. Archiving may interrupt it. Continue? (y/N) ", "",
+                redraw=self._draw)
+            if not ok or answer.strip().lower() not in ("y", "yes"):
+                self.status = " archive cancelled"
+                return
+        action = "archive" if archived else "unarchive"
+        try:
+            source.set_archived(session, archived)
+        except OSError as e:
+            self.status = " could not %s: %s" % (action, e)
+            return
+
+        old_row = self._sel
+        self._all = INDEX.load(include_archived=self._include_archived)
+        updated = next((s for s in self._all if (s.source, s.id) == (session.source, session.id)), None)
+        if updated is not None and session.path in self._expanded:
+            self._expanded.discard(session.path)
+            self._expanded.add(updated.path)
+        self._refilter(keep=False)
+        self._sel = next((i for i, row in enumerate(self._view) if row is updated),
+                         min(old_row, max(0, len(self._view) - 1)))
+        self.status = " %sd: %s" % (action, session.title)
+
     def on_rescan(self) -> None:
         """Reload all sessions from disk (picking up new or changed transcripts) and refilter.
 
         Example: after a new transcript appears, on_rescan() -> len(self._all) grows by 1 and
         status == " rescanned: 11 sessions" (subagents are not counted)
         """
-        self._all = INDEX.load()
+        self._all = INDEX.load(include_archived=self._include_archived)
         self._refilter()
         self.status = " rescanned: %d sessions" % self._top_level_count(self._all)
 
@@ -4757,7 +5068,8 @@ class Viewer(object):
 
 def browse(scr: Window, sessions: List[Session], query: str,
            source: str,
-           background: Optional[Tuple[int, int, int]] = None) -> Tuple[Optional[Session], Optional[List[str]]]:
+           background: Optional[Tuple[int, int, int]] = None,
+           include_archived: bool = False) -> Tuple[Optional[Session], Optional[List[str]]]:
     """Run the interactive browser (called inside curses.wrapper).
 
     Returns (session chosen for resume or None, edited resume argv or None).
@@ -4768,6 +5080,7 @@ def browse(scr: Window, sessions: List[Session], query: str,
         query: Initial filter text.
         source: Initial source filter: "all", "claude" or "codex".
         background: Terminal background (r, g, b) for the row stripe color, or None.
+        include_archived: Whether to show archives initially.
 
     Returns:
         A (session, argv) tuple: the session chosen for resume (None if the user quit) and the
@@ -4784,18 +5097,19 @@ def browse(scr: Window, sessions: List[Session], query: str,
         curses.mouseinterval(0)
     except curses.error:
         pass  # no mouse support in this terminal; keys still work
-    app = App(scr, sessions, query, source, background)
+    app = App(scr, sessions, query, source, background, include_archived)
     app.run()
     return app.resume, app.resume_override
 
 
-def run_tui(query: str, source: Optional[str] = None) -> int:
+def run_tui(query: str, source: Optional[str] = None, include_archived: bool = False) -> int:
     """Run the interactive browser and, if a session was chosen, exec its resume command in the
     session's directory. Returns an exit code (it does not return after a successful exec).
 
     Args:
         query: Initial filter text.
         source: "claude", "codex" or None for both.
+        include_archived: Whether to show archives initially.
 
     Returns:
         The exit code: 0 normal, 2 not a terminal, 127 resume command not found, 130 Ctrl-C.
@@ -4807,13 +5121,14 @@ def run_tui(query: str, source: Optional[str] = None) -> int:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         sys.stderr.write("ai-sessions: interactive mode needs a terminal (try --list)\n")
         return 2
-    sessions = INDEX.load(progress=True)
+    sessions = INDEX.load(progress=True, include_archived=include_archived)
     # Ask the terminal for its background before curses starts (it would swallow the reply).
     background = None
     if not (os.environ.get("AI_SESSIONS_STRIPE") or "").strip():
         background = Theme.query_background()
     try:
-        chosen, argv_override = curses.wrapper(browse, sessions, query, source or "all", background)
+        chosen, argv_override = curses.wrapper(browse, sessions, query, source or "all", background,
+                                                include_archived)
     except KeyboardInterrupt:
         return 130
     if chosen is not None:
@@ -5003,7 +5318,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     Returns:
         The ArgumentParser with the query, --list, --agents, --starred, --open, --search, --source, --show, --star,
-        --unstar, --star-status, --tools, --mine, --claude-cmd and --codex-cmd options.
+        --unstar, --star-status, --include-archived, --tools, --mine, --claude-cmd and --codex-cmd options.
 
     Example: build_arg_parser().parse_args(["--list", "fix"]).query -> ["fix"]
     """
@@ -5023,6 +5338,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--starred", action="store_true", help="with --list: only starred sessions")
     ap.add_argument("--open", action="store_true",
                     help="with --list: only sessions open in a terminal now (Claude Code and Codex)")
+    ap.add_argument("--include-archived", action="store_true", help="include archived sessions")
     star = ap.add_mutually_exclusive_group()
     star.add_argument("--star", metavar="ID", nargs="?", const="",
                       help="star a session (id or unique prefix); without ID, the session "
@@ -5086,13 +5402,13 @@ def main() -> int:
     if args.agents and not args.list:
         ap.error("--agents requires --list")
     if star_ops:
-        sessions = INDEX.load()
+        sessions = INDEX.load(include_archived=args.include_archived)
         if args.source:
             sessions = [s for s in sessions if s.source == args.source]
         ident, on = star_ops[0]
         return cmd_star(sessions, ident or None, on, args.source)
     if args.list or args.show:
-        sessions = INDEX.load()
+        sessions = INDEX.load(include_archived=args.include_archived)
         if args.source:
             sessions = [s for s in sessions if s.source == args.source]
         try:
@@ -5105,7 +5421,7 @@ def main() -> int:
             except Exception:
                 pass
             return 0
-    return run_tui(q, args.source)
+    return run_tui(q, args.source, args.include_archived)
 
 
 if __name__ == "__main__":

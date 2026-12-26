@@ -28,7 +28,8 @@ One executable script (no `.py` suffix), in layers:
    and looked up by key in `SOURCES`. A source has display attributes (`tag`, `label`,
    `assistant_name`), resume settings (`default_cmd`, `resume_args`, `cmd_override`),
    `session_env_var`, and methods `_root`, `scan_root`, `discover`, `parse`,
-   `title_overrides`, `live_sessions`, `_resume_template` and `resume_argv`. `Source.parse` turns a JSONL
+   `title_overrides`, `live_sessions`, `archive_root`, `archive_inventory`, `set_archived`, `_resume_template` and
+   `resume_argv`. `Source.parse` turns a JSONL
    transcript into a `Summary` (index entry) and a list of `Msg` dicts; the type comments
    near the top of the script define both. Injected harness messages are dropped via each
    source's `NOISE`. Shared helpers (`_iter_json`, `_make_summary`, ...) are static/instance
@@ -49,10 +50,14 @@ One executable script (no `.py` suffix), in layers:
    `Source.live_sessions()` (Claude Code's `~/.claude/sessions/<pid>.json` markers, pid-checked;
    Codex's `thread-writer-locks/<id>.lock` files, trusted only while `app-server-daemon/daemon.pid` is alive)
    is applied in `INDEX.load` as `Session.live` ("", "busy", "idle" or "open"), fresh each
-   call and not cached, so no `INDEX_VERSION` bump. `INDEX.load` also links subagents on every
+   call and not cached. Archive state is also fresh on each load. Codex moves archive transcripts
+   under `archived_sessions`, which the index only parses and prunes when archives are included.
+   Claude Code writes `<project>/<id>/archived.json`, and a later user prompt (from the cached
+   `last_prompt_ts` summary field) supersedes the marker. `INDEX.load` also links subagents on every
    call (`Session.parent_session` / `Session.agents`; nested ones flattened onto the top-level
    session, orphans and parent loops left as top-level sessions); it still returns all of them,
-   so `--show` and `--star` work on subagent ids. The
+   so `--show` and `--star` work on subagent ids. Archived sessions and descendants are hidden
+   unless `--include-archived` or the browser's `A` toggle includes them. The
    `skills/star-session` skill (Claude Code and Codex) calls `ai-sessions --star` /
    `--unstar` / `--star-status`, which find the current session via `CODEX_THREAD_ID` /
    `CLAUDE_CODE_SESSION_ID`. `SessionFilter` (query, source, project, starred-only, open-only, sort) says
@@ -70,7 +75,10 @@ One executable script (no `.py` suffix), in layers:
    (full-screen transcript) share one. Resuming goes through `App.choose_resume` and
    `Source.resume_argv`, configured by `AI_SESSIONS_*_CMD`; a subagent resumes its parent.
    `App._expanded` holds the paths of sessions whose subagent rows are shown (the `a` key);
-   `display_title` formats subagent titles for both the list and `--list --agents`. `Theme` owns every color
+   `display_title` labels subagents and archives in both the browser list and `--list`. The browser's
+   `x` key calls `Source.set_archived` for the selected top-level session and reloads the view.
+   Claude updates its archive marker atomically. Codex runs its native archive or unarchive CLI
+   command with `CODEX_HOME` set to the same home the browser reads. `Theme` owns every color
    decision (terminal background detection, row stripe, palette) and builds the curses
    attribute table (`curses_attrs`) that `App` hands to its `Screen`.
    `KEY_BINDINGS` is the single table behind both keymaps and the help screen

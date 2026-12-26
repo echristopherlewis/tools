@@ -21,7 +21,18 @@ ai-sessions --unstar [ID]        # unstar it
 ai-sessions --star-status [ID]   # print "starred ..." or "not starred ..."
 ai-sessions --list --starred     # only starred sessions
 ai-sessions --list --open        # only sessions open now (Claude Code and Codex)
+ai-sessions --list --include-archived    # include archived sessions
 ```
+
+Archived sessions are hidden by default. Press `A` in the browser to show or hide them, or
+pass `--include-archived` to the browser, `--list`, `--show` or the star commands.
+Visible archived sessions and their subagents carry an `[archived]` label in the list title.
+Press `x` on a top-level session to archive it, or on a visible archive to unarchive it.
+Archiving an open session asks for confirmation (`y` to proceed).
+For Codex, the action requires a CLI with `codex archive` and `codex unarchive`.
+The browser passes its Codex home to the CLI as `CODEX_HOME` and reads archives from that
+home's `archived_sessions` directory. For Claude Code, the browser updates
+`<project>/<session id>/archived.json`. A newer user prompt in the transcript clears the archive state.
 
 Claude Code sessions that are running in a terminal right now, and Codex sessions loaded by the
 Codex background service, are highlighted: a green
